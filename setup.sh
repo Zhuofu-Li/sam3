@@ -9,7 +9,7 @@ if [[ "$(uname -s)" != Linux ]]; then
   exit 1
 fi
 
-for tool in git python3.12; do
+for tool in git curl; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Missing prerequisite: $tool" >&2
     exit 1
@@ -17,6 +17,9 @@ for tool in git python3.12; do
 done
 
 export XDG_CACHE_HOME="$project_dir/.cache"
+runtime_dir="$project_dir/.runtime"
+export UV_CACHE_DIR="$XDG_CACHE_HOME/uv"
+export UV_PYTHON_INSTALL_DIR="$runtime_dir/python"
 export PIP_CACHE_DIR="$XDG_CACHE_HOME/pip"
 export HF_HOME="$XDG_CACHE_HOME/huggingface"
 export HF_HUB_CACHE="$HF_HOME/hub"
@@ -26,7 +29,7 @@ export TORCH_HOME="$XDG_CACHE_HOME/torch"
 export TRITON_CACHE_DIR="$XDG_CACHE_HOME/triton"
 export TORCHINDUCTOR_CACHE_DIR="$XDG_CACHE_HOME/torchinductor"
 export TMPDIR="$project_dir/.tmp"
-mkdir -p -- "$XDG_CACHE_HOME" "$TMPDIR" videos output weights
+mkdir -p -- "$XDG_CACHE_HOME" "$TMPDIR" "$runtime_dir/bin" videos output weights
 
 # Keep generated files and Hugging Face credentials out of accidental commits.
 if [[ -d .git ]]; then
@@ -37,13 +40,27 @@ if [[ -d .git ]]; then
       '/.venv/' '/.cache/' '/.tmp/' '/sam3-upstream/' \
       '/weights/' '/videos/' '/output/' >> "$exclude_file"
   fi
+  if ! grep -Fxq '/.runtime/' "$exclude_file" 2>/dev/null; then
+    printf '%s\n' '/.runtime/' >> "$exclude_file"
+  fi
 fi
 
-if [[ ! -x .venv/bin/python ]]; then
-  python3.12 -m venv .venv
+uv_bin="$runtime_dir/bin/uv"
+if [[ ! -x "$uv_bin" ]]; then
+  echo "Installing uv in the project directory..."
+  installer="$TMPDIR/uv-install.sh"
+  curl --fail --silent --show-error --location https://astral.sh/uv/install.sh \
+    --output "$installer"
+  UV_UNMANAGED_INSTALL="$runtime_dir/bin" sh "$installer"
 fi
-python_bin="$project_dir/.venv/bin/python"
-hf_bin="$project_dir/.venv/bin/hf"
+
+venv_dir="$runtime_dir/venv"
+python_bin="$venv_dir/bin/python"
+hf_bin="$venv_dir/bin/hf"
+if [[ ! -x "$python_bin" ]]; then
+  echo "Installing project-local Python 3.12..."
+  "$uv_bin" --no-config venv --managed-python --python 3.12 --seed "$venv_dir"
+fi
 
 echo "Installing CUDA PyTorch..."
 "$python_bin" -m pip install torch==2.10.0 torchvision \
@@ -73,4 +90,4 @@ fi
 
 test -s weights/sam3.pt
 printf '\nSetup complete. Put your MP4 at videos/input.mp4, then run from the project directory:\n\n'
-printf '%s\n' '  .venv/bin/python track_traffic_lights.py videos/input.mp4 output/traffic_lights.mp4 --checkpoint weights/sam3.pt'
+printf '%s\n' '  .runtime/venv/bin/python track_traffic_lights.py videos/input.mp4 output/traffic_lights.mp4 --checkpoint weights/sam3.pt'
