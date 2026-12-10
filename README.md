@@ -4,52 +4,37 @@
 
 ## 1. 检查服务器环境
 
-下面的命令适用于有 NVIDIA GPU 的 Linux 服务器，需要 Git、Python 3.12 和可用的 Python `venv` 模块。PyTorch 安装命令使用 Meta 示例里的 CUDA 12.8 软件包，先确认服务器驱动支持该版本。 [Meta 官方安装说明](https://github.com/facebookresearch/sam3#installation)
+下面的命令适用于有 NVIDIA GPU 的 Linux 服务器，需要 Bash、Git、curl 和支持 CUDA 12.8 的 NVIDIA 驱动。安装脚本用 uv 下载 Python 3.12，整个过程可以用普通用户运行。 [Meta 官方安装说明](https://github.com/facebookresearch/sam3#installation) · [uv 的 Python 安装说明](https://docs.astral.sh/uv/guides/install-python/)
 
 ```bash
 nvidia-smi
-python3.12 --version
+git --version
+curl --version
 ```
 
 ## 2. 下载代码并安装依赖
 
-从你想存放项目的目录执行以下命令。Python 环境、SAM 3 源码、安装临时文件和下载缓存均放在克隆后的项目目录里。
+从你想存放项目的目录执行以下命令。已有本仓库的副本时，在项目根目录运行 `git pull --ff-only`，然后执行 `bash setup.sh`。
 
 ```bash
 git clone https://github.com/Zhuofu-Li/sam3.git
 cd sam3
 
-export PIP_CACHE_DIR="$PWD/.cache/pip"
-export HF_HOME="$PWD/.cache/huggingface"
-export XDG_CACHE_HOME="$PWD/.cache"
-export TMPDIR="$PWD/.tmp"
-mkdir -p "$TMPDIR" videos output weights
-
-python3.12 -m venv .venv
-source .venv/bin/activate
-
-python -m pip install torch==2.10.0 torchvision \
-  --index-url https://download.pytorch.org/whl/cu128
-
-git clone https://github.com/facebookresearch/sam3.git sam3-upstream
-python -m pip install -e ./sam3-upstream \
-  'setuptools<81' 'opencv-python-headless<4.12' \
-  psutil einops pycocotools scipy
+bash setup.sh
 ```
 
-OpenCV 使用适合无桌面服务器的版本，并限制版本以兼容 SAM 3 要求的 NumPy 1.x。安装后检查模型模块能否导入，以及 PyTorch 能否在 GPU 上创建张量。预期打印 `cuda:0` 和 GPU 名称。 [SAM 3 依赖配置](https://github.com/facebookresearch/sam3/blob/main/pyproject.toml)
+脚本把 uv、Python 3.12 和虚拟环境装到 `.runtime/`，把 Meta SAM 3 源码放到 `sam3-upstream/`，缓存和安装临时文件分别放到 `.cache/` 和 `.tmp/`。它会安装 CUDA 12.8 版 PyTorch、在 GPU 上创建张量，并检查 SAM 3 能否导入。已有的旧版 `.venv/` 可以保留，新命令使用 `.runtime/venv/bin/python`。
 
 ```bash
-python -c 'import torch, cv2; from sam3.model_builder import build_sam3_video_predictor; print(torch.zeros(1, device="cuda").device, torch.cuda.get_device_name(0))'
+.runtime/venv/bin/python --version
+.runtime/venv/bin/python -c 'import torch; print(torch.zeros(1, device="cuda").device, torch.cuda.get_device_name(0))'
 ```
 
 ## 3. 下载预训练权重
 
-登录 Hugging Face 并申请 `facebook/sam3` 的访问权限。取得权限后，在终端用同一账号的读取令牌登录。若询问是否把令牌添加到 Git 凭据，选择否。权重约 3.45 GB，下载后保存在 `weights/sam3.pt`。请将含登录凭据的 `.cache/` 留在服务器本地。 [SAM 3 权重页面](https://huggingface.co/facebook/sam3/tree/main)
+首次安装前，请在 Hugging Face 网页申请 `facebook/sam3` 的访问权限。安装脚本会在需要时提示登录并下载约 3.45 GB 的 `sam3.pt`。若询问是否把令牌添加到 Git 凭据，选择否。请将含登录凭据的 `.cache/` 留在服务器本地。 [SAM 3 权重页面](https://huggingface.co/facebook/sam3/tree/main)
 
 ```bash
-hf auth login
-hf download facebook/sam3 sam3.pt --local-dir ./weights
 ls -lh ./weights/sam3.pt
 ```
 
@@ -58,9 +43,7 @@ ls -lh ./weights/sam3.pt
 把待检测视频上传为项目下的 `videos/input.mp4`。首次建议用一段能清楚看到路口灯头的短片。保持当前目录为项目根目录，执行：
 
 ```bash
-source .venv/bin/activate
-
-python track_traffic_lights.py \
+.runtime/venv/bin/python track_traffic_lights.py \
   videos/input.mp4 output/traffic_lights.mp4 \
   --checkpoint weights/sam3.pt
 ```
@@ -71,7 +54,7 @@ python track_traffic_lights.py \
 
 | 现象 | 处理 |
 | --- | --- |
-| CUDA 检查失败 | 先确认 `nvidia-smi` 能看到 GPU，再确认已激活 `.venv`，且安装了 CUDA 版 PyTorch。容器或调度任务也需要分配 GPU。 |
+| CUDA 检查失败 | 先确认 `nvidia-smi` 能看到 GPU，且驱动支持 CUDA 12.8。容器或调度任务也需要分配 GPU。 |
 | 下载返回 401 或 403 | 检查 Hugging Face 网页上是否已获得模型访问权限，以及 CLI 登录的账号是否一致。 |
 | 权重文件不存在 | 从项目根目录运行命令，确认 `weights/sam3.pt` 已完整下载。 |
 | 内存或显存不足 | 先截取几秒的输入视频，验证流程后再处理更长的片段。 |
