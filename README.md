@@ -54,6 +54,19 @@ ls -lh ./weights/sam3.pt
 
 如果沿用已经配好的服务器环境，可在该环境里运行 `python -m pip install --only-binary=av 'av>=16'` 补装视频编码依赖。用 `setup.sh` 安装的环境会自动安装 PyAV。
 
+## 检查 RF-DETR 索引的帧对齐与逐帧掩码
+
+在项目根目录使用完整 JSON 索引。默认选择第一条有有效交通灯框的 `cam_1` 样本，也可用 `--sample-id` 指定。索引中的 MP4 路径在本机不可用时，用 `--video /path/to/input.mp4` 指向同一视频。
+
+```bash
+.runtime/venv/bin/python inspect_cam_masks.py /path/to/index.json output/inspect_01 \
+  --sample-id DI20251209080102D2924087254 --checkpoint weights/sam3.pt
+```
+
+按原图像素 XYXY 解读检测框。每帧每个有效框独立提示 SAM 3 实例分割，保留框内预测，再从灯头内提取高亮红黄绿区域及相连的亮白区域。每个 ID 在 `<id>/housing/` 和 `<id>/emission/` 下各有一套原分辨率二值 PNG，文件名是从 0 开始的原视频帧号。`null` 和区间外帧写全黑，具体原因见 `frames.csv`。发光掩码是启发式结果，检查反光、过曝和换灯帧后再用于编辑。
+
+查看 `preview.mp4` 中的黄框、青色灯头、紫色发光区，以及帧号、ID 和框数组下标 i。默认按长度推断布局：数组长度等于视频帧数时按整段视频索引，否则若匹配 range 的闭区间或半开区间长度则从 range 起点映射；其余情况要求显式选择。可用 `--layout video` 或 `--layout range` 指定起点，再用 `--frame-offset -1` 等参数调整。重跑请换输出目录，方便比较。每个 ID 每帧生成两张图片，请按视频长度及 ID 数量预留空间。
+
 ## 常见问题
 
 | 现象 | 处理 |

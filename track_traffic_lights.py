@@ -56,7 +56,7 @@ def detect_and_track(video, checkpoint):
     return detections
 
 
-def write_video(video, output, detections):
+def write_video(video, output, detections, *, overlay=None):
     import av
 
     with av.open(str(video)) as source:
@@ -69,19 +69,19 @@ def write_video(video, output, detections):
         encoded = Path(temp_dir) / "encoded.mp4"
         if encoder and encoder != "libx265":
             try:
-                encode_video(video, encoded, detections, encoder, rate)
+                encode_video(video, encoded, detections, encoder, rate, overlay)
             except (av.FFmpegError, av.codec.codec.UnknownCodecError) as error:
                 print(f"Could not encode {source_codec} ({error}). Retrying with H.265.")
             else:
                 encoded.rename(output)
                 return source_codec
 
-        encode_video(video, encoded, detections, "libx265", rate)
+        encode_video(video, encoded, detections, "libx265", rate, overlay)
         encoded.rename(output)
         return "hevc"
 
 
-def encode_video(video, output, detections, encoder, rate):
+def encode_video(video, output, detections, encoder, rate, overlay=None):
     import av
     import cv2
     from fractions import Fraction
@@ -108,6 +108,8 @@ def encode_video(video, output, detections, encoder, rate):
             frame_index = 0
             color = (0, 220, 255)
             while ok:
+                if overlay is not None:
+                    overlay(frame_index, frame)
                 ids, boxes = detections.get(frame_index, ((), ()))
                 for obj_id, (x, y, w, h) in zip(ids, boxes, strict=True):
                     # SAM 3 returns normalized top-left x/y and width/height.
