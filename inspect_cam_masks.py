@@ -74,29 +74,18 @@ def make_segmenter(checkpoint):
     return segment
 
 
-def emission_mask(bgr, housing):
-    """Keep colored bright components and adjoining bright low-saturation cores."""
-    hue, sat, val = cv2.split(cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV))
-    color = (hue <= 95) | (hue >= 165)
-    seed = housing & color & (sat >= 75) & (val >= 125)
-    candidate = seed | (housing & (sat < 75) & (val >= 210))
-    _, labels = cv2.connectedComponents(candidate.astype(np.uint8))
-    return np.isin(labels, np.unique(labels[seed]))
-
-
 def process(video, dest, camera, tracks, origins, segment):
     cap = cv2.VideoCapture(str(video))
     width, height = camera["width"], camera["height"]
     count = 0
     for track in tracks:
-        for kind in ("housing", "emission"):
-            (dest / str(track["id"]) / kind).mkdir(parents=True)
+        (dest / str(track["id"]) / "housing").mkdir(parents=True)
 
     try:
         with (dest / "frames.csv").open("w", newline="", encoding="utf8") as log:
             rows = csv.writer(log)
             rows.writerow(["frame", "id", "box_index", "status", "x1", "y1", "x2", "y2",
-                           "housing_pixels", "emission_pixels"])
+                           "housing_pixels"])
             while True:
                 ok, frame = cap.read()
                 if not ok:
@@ -109,22 +98,18 @@ def process(video, dest, camera, tracks, origins, segment):
                     inside = 0 <= i < len(boxes)
                     raw = boxes[i] if inside else None
                     status = "null" if inside else "outside"
-                    masks = np.zeros((2, height, width), dtype=np.uint8)
+                    mask = np.zeros((height, width), dtype=np.uint8)
                     box = ("",) * 4
                     if raw is not None:
                         box = pixel_box(raw, width, height)
                         x1, y1, x2, y2 = box
-                        housing = segment(frame, box)
-                        light = emission_mask(frame[y1:y2, x1:x2], housing)
-                        masks[0, y1:y2, x1:x2] = housing * 255
-                        masks[1, y1:y2, x1:x2] = light * 255
+                        mask[y1:y2, x1:x2] = segment(frame, box) * 255
                         status = "box"
-                    for kind, mask in zip(("housing", "emission"), masks, strict=True):
-                        path = dest / str(track["id"]) / kind / f"{count:06d}.png"
-                        if not cv2.imwrite(str(path), mask):
-                            raise OSError(f"Could not write {path}")
+                    path = dest / str(track["id"]) / "housing" / f"{count:06d}.png"
+                    if not cv2.imwrite(str(path), mask):
+                        raise OSError(f"Could not write {path}")
                     rows.writerow([count, track["id"], i if inside else "", status, *box,
-                                   np.count_nonzero(masks[0]), np.count_nonzero(masks[1])])
+                                   np.count_nonzero(mask)])
                 count += 1
     finally:
         cap.release()
@@ -139,10 +124,9 @@ def process(video, dest, camera, tracks, origins, segment):
             if not 0 <= i < len(boxes) or boxes[i] is None:
                 continue
             x1, y1, x2, y2 = pixel_box(boxes[i], width, height)
-            for kind, color in (("housing", (255, 180, 0)), ("emission", (220, 0, 255))):
-                path = dest / str(track["id"]) / kind / f"{f:06d}.png"
-                mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE) > 0
-                frame[mask] = .5 * frame[mask] + .5 * np.asarray(color)
+            path = dest / str(track["id"]) / "housing" / f"{f:06d}.png"
+            mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE) > 0
+            frame[mask] = .5 * frame[mask] + .5 * np.asarray((255, 180, 0))
             cv2.rectangle(frame, (x1,y1), (x2-1,y2-1), (0, 230, 255), 1)
             cv2.putText(frame, f"ID {track['id']} i={i}", (x1, max(14,y1-3)),
                         cv2.FONT_HERSHEY_SIMPLEX, .45, (0, 230, 255), 1, cv2.LINE_AA)
