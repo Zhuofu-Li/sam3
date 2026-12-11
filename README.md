@@ -71,14 +71,14 @@ ls -lh ./weights/sam3.pt
 
 ### 用清晰框播种并检查传播漂移
 
-`propagate_cam_masks.py` 使用与上述检查脚本相同的像素 XYXY 和帧布局约定。以下命令选取索引中前三个有框的 cam_1 样本，从各自首个有效框开始处理最多 250 帧：
+`propagate_cam_masks.py` 同时支持 1.1 的 samples 和 1.2 的 chunks。新版按 sample_id、camera、instance_id 合并片段，原帧号为半开区间 range 的起点加 chunk 内下标。重叠帧优先选有效框，再选较高 scores，同分优先较小 chunk_index。输入框按原图像素 XYXY 读取。以下命令从原视频第 0 帧开始处理最多 250 帧：
 
 ```bash
 .runtime/venv/bin/python propagate_cam_masks.py "$INDEX" output/demo/run01 \
   --checkpoint "$CKPT" --count 3 --frames 250
 ```
 
-每条轨迹按框面积与局部清晰度对候选帧排序，选出能产生有效实例掩码的种子，在窗口内首末有效框之间双向传播。窗口外推由首末有效框限制；两框之间的 null 帧可以得到传播结果。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.35）时重新分割，通过同一阈值才用新 mask 重启传播。修正失败时该帧输出空 mask。发光区逐帧从当前原图和灯头 mask 提取。
+每条实例优先在输出窗口内按框面积与局部清晰度选择种子。窗口内缺少合格种子时，从窗口外按距离寻找。传播覆盖指定窗口，默认从第 0 帧到视频结束，可用 `--start` 和 `--frames` 缩短。首末有效框之外的非空结果标为 `extrapolated`，空预测标为 `not_visible`；这两类帧均缺少检测框核验。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.35）就尝试重新分割。CSV 中的 chunk_id、boxes_index 和 detector_score 可追溯提示来源。发光区仍逐帧提取。
 
 每个样本生成 `<ID>/{housing,emission}/原帧号.png`、`frames.csv` 和无声三栏 `preview.mp4`。预览依次显示原图检测框、局部灯头叠加、仅在发光区内的紫色试改色。CSV 按轨迹和传播顺序记录原帧号、boxes 下标、状态与修正前 IoU。使用 `--sample-id` 指定单一样本，`--start` 指定零基起始帧。图像分割器与视频跟踪器同时占用 GPU；首次运行可用一个短窗口检验。需要上游版本支持视频请求 `add_mask`。
 
