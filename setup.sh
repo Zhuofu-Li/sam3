@@ -73,8 +73,8 @@ if [[ ! -d sam3-upstream/.git ]]; then
 fi
 "$python_bin" -m pip install -e ./sam3-upstream \
   'setuptools<81' 'opencv-python-headless<4.12' \
-  psutil einops pycocotools scipy
-"$python_bin" -c 'import cv2; from sam3.model_builder import build_sam3_video_predictor'
+  psutil einops pycocotools scipy 'av>=16' --only-binary=av
+"$python_bin" -c 'import av, cv2; from sam3.model_builder import build_sam3_video_predictor; av.Codec("libx265", "w")'
 
 if [[ ! -s weights/sam3.pt ]]; then
   if ! "$hf_bin" auth whoami >/dev/null 2>&1; then

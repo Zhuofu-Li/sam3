@@ -3,6 +3,16 @@
 import argparse
 import math
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+MP4_ENCODERS = {
+    "h264": "libx264",
+    "hevc": "libx265",
+    "mpeg4": "mpeg4",
+    "av1": "libsvtav1",
+    "vp9": "libvpx-vp9",
+}
 
 
 def detect_and_track(video, checkpoint):
@@ -47,21 +57,53 @@ def detect_and_track(video, checkpoint):
 
 
 def write_video(video, output, detections):
+    import av
+
+    with av.open(str(video)) as source:
+        stream = source.streams.video[0]
+        source_codec = stream.codec_context.name
+        rate = stream.average_rate
+
+    encoder = MP4_ENCODERS.get(source_codec)
+    with TemporaryDirectory(dir=output.parent) as temp_dir:
+        encoded = Path(temp_dir) / "encoded.mp4"
+        if encoder and encoder != "libx265":
+            try:
+                encode_video(video, encoded, detections, encoder, rate)
+            except (av.FFmpegError, av.codec.codec.UnknownCodecError) as error:
+                print(f"Could not encode {source_codec} ({error}). Retrying with H.265.")
+            else:
+                encoded.rename(output)
+                return source_codec
+
+        encode_video(video, encoded, detections, "libx265", rate)
+        encoded.rename(output)
+        return "hevc"
+
+
+def encode_video(video, output, detections, encoder, rate):
+    import av
     import cv2
+    from fractions import Fraction
 
     capture = cv2.VideoCapture(str(video))
     try:
         fps = capture.get(cv2.CAP_PROP_FPS)
         ok, frame = capture.read()
-        if not ok or not math.isfinite(fps) or fps <= 0:
+        if not ok or (not rate and (not math.isfinite(fps) or fps <= 0)):
             raise RuntimeError(f"Could not read video frames or FPS: {video}")
 
         height, width = frame.shape[:2]
-        writer = cv2.VideoWriter(str(output), cv2.VideoWriter_fourcc(*"mp4v"), fps,
-                                 (width, height))
-        try:
-            if not writer.isOpened():
-                raise RuntimeError(f"Could not open MP4 output: {output}")
+        with av.open(str(output), mode="w", options={"movflags": "+faststart"}) as container:
+            stream = container.add_stream(encoder, rate=rate or Fraction(fps).limit_denominator(100_000))
+            stream.width = width
+            stream.height = height
+            stream.pix_fmt = "yuv444p" if width % 2 or height % 2 else "yuv420p"
+            if encoder == "libx265":
+                stream.codec_context.codec_tag = "hvc1"
+                stream.options = {"preset": "fast", "crf": "23", "x265-params": "log-level=error"}
+            elif encoder == "libx264":
+                stream.options = {"preset": "fast", "crf": "20"}
 
             frame_index = 0
             color = (0, 220, 255)
@@ -76,11 +118,11 @@ def write_video(video, output, detections):
                     cv2.rectangle(frame, (left, top), (right, bottom), color, 2)
                     cv2.putText(frame, f"ID {obj_id}", (left, max(15, top - 5)),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2, cv2.LINE_AA)
-                writer.write(frame)
+                encoded_frame = av.VideoFrame.from_ndarray(frame, format="bgr24")
+                container.mux(stream.encode(encoded_frame))
                 frame_index += 1
                 ok, frame = capture.read()
-        finally:
-            writer.release()
+            container.mux(stream.encode())
     finally:
         capture.release()
 
@@ -104,9 +146,9 @@ def main():
         parser.error("checkpoint file does not exist")
 
     detections = detect_and_track(args.input, args.checkpoint)
-    write_video(args.input, args.output, detections)
+    codec = write_video(args.input, args.output, detections)
     annotated_frames = sum(len(ids) > 0 for ids, _ in detections.values())
-    print(f"Saved {args.output} ({annotated_frames} frames with detections)")
+    print(f"Saved {args.output} (video codec: {codec}, {annotated_frames} frames with detections)")
 
 
 if __name__ == "__main__":

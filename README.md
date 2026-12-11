@@ -2,6 +2,8 @@
 
 `track_traffic_lights.py` 使用 Meta 的预训练 SAM 3 和 `traffic light` 文本提示。输入为 MP4，输出为叠加灯头检测框和轨迹 ID 的无声 MP4。框统一为黄色，本示例只检测和跟踪灯头。
 
+导出时优先使用与输入相同的视频编码（H.264、H.265、MPEG-4 Part 2、AV1 或 VP9）。遇到其他编码或原编码不可用时，输出 H.265（HEVC）。画框会重新编码视频，输出按输入标称帧率写为恒定帧率，编码参数和可变帧率的逐帧时间戳可能与原视频不同。
+
 ## 1. 检查服务器环境
 
 下面的命令适用于有 NVIDIA GPU 的 Linux 服务器，需要 Bash、Git、curl 和支持 CUDA 12.8 的 NVIDIA 驱动。安装脚本用 uv 下载 Python 3.12，整个过程可以用普通用户运行。 [Meta 官方安装说明](https://github.com/facebookresearch/sam3#installation) · [uv 的 Python 安装说明](https://docs.astral.sh/uv/guides/install-python/)
@@ -48,7 +50,9 @@ ls -lh ./weights/sam3.pt
   --checkpoint weights/sam3.pt
 ```
 
-成功后，终端会打印结果路径和有检测结果的帧数。打开 `output/traffic_lights.mp4`，检查灯头周围的黄色框、`ID` 标签，以及同一盏灯在连续帧中的 ID 是否一致。再次运行时请换一个输出文件名，脚本会拒绝覆盖已有文件。
+成功后，终端会打印结果路径、输出编码和有检测结果的帧数。打开 `output/traffic_lights.mp4`，检查灯头周围的黄色框、`ID` 标签，以及同一盏灯在连续帧中的 ID 是否一致。再次运行时请换一个输出文件名，脚本会拒绝覆盖已有文件。
+
+如果沿用已经配好的服务器环境，可在该环境里运行 `python -m pip install --only-binary=av 'av>=16'` 补装视频编码依赖。用 `setup.sh` 安装的环境会自动安装 PyAV。
 
 ## 常见问题
 
