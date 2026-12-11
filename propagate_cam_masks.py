@@ -3,6 +3,7 @@ import argparse
 import csv
 import json
 import math
+from collections import deque
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,7 @@ from tempfile import TemporaryDirectory
 import cv2
 import numpy as np
 
-from inspect_cam_masks import emission_mask, frame_origin, make_segmenter, pixel_box
+from inspect_cam_masks import frame_origin, make_segmenter, pixel_box
 from track_traffic_lights import write_video
 
 
@@ -43,11 +44,15 @@ def index_samples(index, sample_id=None):
             track = tracks[obj]
             for i, (box, score) in enumerate(zip(boxes, scores, strict=True)):
                 f = begin+i
-                rank = (box is not None, float(score) if score is not None else -1)
                 prior = track["provenance"].get(f)
-                if prior is None or rank > prior[0]:
-                    track["boxes"][f] = box
-                    track["provenance"][f] = (rank, c["chunk_id"], i, score)
+                if prior is not None:
+                    prior_score = prior[2]
+                    old_rank = (track["boxes"][f] is not None, prior_score if prior_score is not None else -1)
+                    new_rank = (box is not None, score if score is not None else -1)
+                    if new_rank <= old_rank:
+                        continue
+                track["boxes"][f] = box
+                track["provenance"][f] = (c["chunk_id"], i, score)
         cam = {k:head[k] for k in ("video_path","width","height","fps")}
         cam.update(frames=count, annotations={"rfdetr":list(tracks.values())})
         yield {"sample_id":name,"cameras":{"cam_1":cam}}
@@ -152,16 +157,58 @@ def propagate(tracker, video, obj, seed_frame, seed, end, step, frames, boxes, s
             tracker.handle_request(dict(type="close_session", session_id=sid))
 
 
-def save_frame(dest, obj, f, image, mask):
-    light = np.zeros_like(mask)
-    if mask.any():
-        x, y, r, b = mask_rect(mask)
-        light[y:b,x:r] = emission_mask(image[y:b,x:r], mask[y:b,x:r])
-    for kind, value in (("housing",mask), ("emission",light)):
-        path = dest / str(obj) / kind / f"{f:06d}.png"
-        if not cv2.imwrite(str(path), value.astype(np.uint8)*255):
-            raise OSError(f"Cannot write {path}")
-    return int(mask.sum()), int(light.sum())
+def follows_recent_motion(frame, box, history):
+    """Reject abrupt jumps or size changes relative to the most recent accepted box."""
+    previous_frame, previous_box = history[-1]
+    width, height = previous_box[2] - previous_box[0], previous_box[3] - previous_box[1]
+    area = (box[2] - box[0]) * (box[3] - box[1])
+    if not 0.5 * width * height <= area <= 2 * width * height:
+        return False
+
+    center_x = (previous_box[0] + previous_box[2]) / 2
+    center_y = (previous_box[1] + previous_box[3]) / 2
+    gap = abs(frame - previous_frame)
+    if len(history) == 2:
+        earlier_frame, earlier_box = history[0]
+        scale = gap / abs(previous_frame - earlier_frame)
+        center_x += (center_x - (earlier_box[0] + earlier_box[2]) / 2) * scale
+        center_y += (center_y - (earlier_box[1] + earlier_box[3]) / 2) * scale
+    distance = math.hypot((box[0] + box[2]) / 2 - center_x, (box[1] + box[3]) / 2 - center_y)
+    return distance <= max(4, 0.5 * math.hypot(width, height)) * math.sqrt(gap)
+
+
+def check_extrapolation(results, seed_frame, seed, edge, edge_box, step, max_untrusted):
+    history = deque([(seed_frame, mask_rect(seed))], maxlen=2)
+    empty = np.zeros_like(seed)
+    untrusted = 0
+    for f, mask, status, iou in results:
+        if (f - edge) * step <= 0:
+            if abs(f - edge) <= 1:
+                box = mask_rect(mask)
+                if box[0] < box[2] and box[1] < box[3]:
+                    history.append((f, box))
+                elif f == edge:
+                    history.append((f, edge_box))
+            yield f, mask, status, iou
+            continue
+
+        box = mask_rect(mask)
+        if box[0] < box[2] and box[1] < box[3] and follows_recent_motion(f, box, history):
+            untrusted = 0
+            history.append((f, box))
+            yield f, mask, "extrapolated", iou
+        else:
+            untrusted += 1
+            status = "not_visible" if box[0] == box[2] else "extrapolation_rejected"
+            yield f, empty, status, iou
+            if untrusted >= max_untrusted:
+                return
+
+
+def save_frame(dest, obj, f, mask):
+    path = dest / str(obj) / "housing" / f"{f:06d}.png"
+    if not cv2.imwrite(str(path), mask.astype(np.uint8) * 255):
+        raise OSError(f"Cannot write {path}")
 
 
 def render_preview(video, dest, records, first, stop):
@@ -174,7 +221,7 @@ def render_preview(video, dest, records, first, stop):
 
     def overlay(f, image):
         h,w = image.shape[:2]
-        full, housing, edited = image.copy(), image.copy(), image.copy()
+        full, housing = image.copy(), image.copy()
         rects, labels = [], []
         for obj, i, box, status in records[f]:
             label = f"ID {obj} i={i} {status}"
@@ -186,21 +233,20 @@ def render_preview(video, dest, records, first, stop):
             if status == "outside":
                 continue
             labels.append(label)
-            for kind, canvas, color in (("housing",housing,(255,190,0)),("emission",edited,(235,0,230))):
-                path = dest / str(obj) / kind / f"{f:06d}.png"
-                mask = cv2.imread(str(path),0) > 0
-                if mask.any():
-                    rects.append(mask_rect(mask))
-                    canvas[mask] = .35*canvas[mask]+.65*np.array(color)
+            path = dest / str(obj) / "housing" / f"{f:06d}.png"
+            mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE) > 0
+            if mask.any():
+                rects.append(mask_rect(mask))
+                housing[mask] = .35 * housing[mask] + .65 * np.asarray((255, 190, 0))
         if rects:
             x = max(0,min(q[0] for q in rects)-20)
             y = max(0,min(q[1] for q in rects)-20)
             r = min(w,max(q[2] for q in rects)+20)
             b = min(h,max(q[3] for q in rects)+20)
-            housing, edited = housing[y:b,x:r], edited[y:b,x:r]
-        pw = w//3
-        for k,(canvas,title) in enumerate(((full,"RF-DETR"),(housing,"Housing"),(edited,"Emission edit"))):
-            left,right = k*pw, (k+1)*pw if k<2 else w
+            housing = housing[y:b,x:r]
+        pw = w//2
+        for k,(canvas,title) in enumerate(((full,"RF-DETR"),(housing,"Housing"))):
+            left,right = k*pw, pw if k == 0 else w
             image[:,left:right] = fit(canvas,right-left,h)
             cv2.putText(image,f"{title}  f={f}",(left+3,18),0,.49,(255,255,255),1,cv2.LINE_AA)
         for j,label in enumerate(labels):
@@ -210,11 +256,15 @@ def render_preview(video, dest, records, first, stop):
 
 def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
     w,h = cam["width"],cam["height"]
+    fps = float(cam["fps"])
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Indexed FPS must be positive to calculate extrapolation length")
+    max_extra = math.floor(args.max_extrapolation_seconds * fps)
     records = {f: [] for f in range(first,stop)}
     with closing(Frames(video,(w,h))) as frames, (dest/"frames.csv").open("w",newline="") as file:
         log = csv.writer(file)
         log.writerow(["frame","id","boxes_index","status","detector_xyxy","pre_correction_iou",
-                      "housing_pixels","emission_pixels","chunk_id","detector_score"])
+                      "housing_pixels","chunk_id","detector_score"])
         for track in tracks:
             obj = track["id"]
             origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
@@ -222,8 +272,7 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
             boxes = {origin+i:pixel_box(raw,w,h) for i,raw in enumerate(seq)
                      if raw is not None and 0 <= origin+i < cam["frames"]}
             bounds = (min(boxes), max(boxes)) if boxes else None
-            for kind in ("housing","emission"):
-                (dest/str(obj)/kind).mkdir(parents=True)
+            (dest/str(obj)/"housing").mkdir(parents=True)
             done = set()
             def record(f, mask, status, iou=None):
                 i = f-origin
@@ -231,11 +280,9 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
                 chunk_id, score = "", ""
                 if "provenance" in track:
                     entry = track["provenance"].get(i)
-                    chunk_id,index,score = entry[1:] if entry else ("","-","")
-                if status == "propagated" and not bounds[0] <= f <= bounds[1]:
-                    status = "extrapolated" if mask.any() else "not_visible"
-                areas = save_frame(dest,obj,f,frames.read(f),mask)
-                log.writerow([f,obj,index,status,boxes.get(f),iou,*areas,chunk_id,score])
+                    chunk_id,index,score = entry if entry else ("","-","")
+                save_frame(dest,obj,f,mask)
+                log.writerow([f,obj,index,status,boxes.get(f),iou,int(mask.sum()),chunk_id,score])
                 records[f].append((obj,index,boxes.get(f),status))
                 done.add(f)
 
@@ -249,13 +296,20 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
                     continue
                 if first <= seed_frame < stop:
                     record(seed_frame,mask,"seed")
-                for step,end in ((-1,first),(1,stop-1)):
+                left = max(first, bounds[0] - max_extra)
+                right = min(stop - 1, bounds[1] + max_extra)
+                if left > right:
+                    break
+                for step,end,edge in ((-1,left,bounds[0]), (1,right,bounds[1])):
                     if (end-seed_frame)*step <= 0:
                         continue
-                    for f,pred,status,iou in propagate(tracker,video,obj,seed_frame,mask,end,step,
-                                                        frames,boxes,segment,args.iou):
-                        if first <= f < stop:
-                            record(f,pred,status,iou)
+                    with closing(propagate(tracker,video,obj,seed_frame,mask,end,step,
+                                           frames,boxes,segment,args.iou)) as results:
+                        for f,pred,status,iou in check_extrapolation(
+                                results, seed_frame, mask, edge, boxes[edge], step,
+                                args.max_untrusted_frames):
+                            if first <= f < stop:
+                                record(f,pred,status,iou)
                 break
             empty = np.zeros((h,w),bool)
             for f in range(first,stop):
@@ -274,11 +328,18 @@ def main():
     p.add_argument("--frames",type=int,help="Maximum preview and mask frames per sample")
     p.add_argument("--checkpoint",type=Path,default=Path("weights/sam3.pt"))
     p.add_argument("--iou",type=float,default=.35)
+    p.add_argument("--max-extrapolation-seconds", type=float, default=1.0,
+                   help="Maximum seconds to extrapolate past each end of the RF-DETR boxes (default: 1; 0 disables)")
+    p.add_argument("--max-untrusted-frames", type=int, default=5,
+                   help="Stop a tail after this many consecutive empty or unstable masks (default: 5)")
     p.add_argument("--layout",choices=["auto","video","range"],default="auto")
     p.add_argument("--frame-offset",type=int,default=0)
     a = p.parse_args()
     if not 0<a.iou<=1 or a.count<1 or (a.frames is not None and a.frames<1) or (a.start is not None and a.start<0):
         p.error("Invalid IoU threshold, sample count or frame window")
+    if (not math.isfinite(a.max_extrapolation_seconds) or a.max_extrapolation_seconds < 0
+            or a.max_untrusted_frames < 1):
+        p.error("Extrapolation seconds must be finite and nonnegative; untrusted frames must be positive")
     with a.index.open(encoding="utf-8-sig") as file:
         samples = index_samples(json.load(file), a.sample_id)
     selected = []
