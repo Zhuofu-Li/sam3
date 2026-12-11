@@ -56,7 +56,7 @@ def detect_and_track(video, checkpoint):
     return detections
 
 
-def write_video(video, output, detections, *, overlay=None):
+def write_video(video, output, detections, *, overlay=None, frame_range=None):
     import av
 
     with av.open(str(video)) as source:
@@ -69,19 +69,19 @@ def write_video(video, output, detections, *, overlay=None):
         encoded = Path(temp_dir) / "encoded.mp4"
         if encoder and encoder != "libx265":
             try:
-                encode_video(video, encoded, detections, encoder, rate, overlay)
+                encode_video(video, encoded, detections, encoder, rate, overlay, frame_range)
             except (av.FFmpegError, av.codec.codec.UnknownCodecError) as error:
                 print(f"Could not encode {source_codec} ({error}). Retrying with H.265.")
             else:
                 encoded.rename(output)
                 return source_codec
 
-        encode_video(video, encoded, detections, "libx265", rate, overlay)
+        encode_video(video, encoded, detections, "libx265", rate, overlay, frame_range)
         encoded.rename(output)
         return "hevc"
 
 
-def encode_video(video, output, detections, encoder, rate, overlay=None):
+def encode_video(video, output, detections, encoder, rate, overlay=None, frame_range=None):
     import av
     import cv2
     from fractions import Fraction
@@ -89,6 +89,9 @@ def encode_video(video, output, detections, encoder, rate, overlay=None):
     capture = cv2.VideoCapture(str(video))
     try:
         fps = capture.get(cv2.CAP_PROP_FPS)
+        first, stop = frame_range if frame_range is not None else (0, None)
+        if first and not capture.set(cv2.CAP_PROP_POS_FRAMES, first):
+            raise RuntimeError(f"Cannot seek to frame {first}")
         ok, frame = capture.read()
         if not ok or (not rate and (not math.isfinite(fps) or fps <= 0)):
             raise RuntimeError(f"Could not read video frames or FPS: {video}")
@@ -105,7 +108,7 @@ def encode_video(video, output, detections, encoder, rate, overlay=None):
             elif encoder == "libx264":
                 stream.options = {"preset": "fast", "crf": "20"}
 
-            frame_index = 0
+            frame_index = first
             color = (0, 220, 255)
             while ok:
                 if overlay is not None:
@@ -123,7 +126,11 @@ def encode_video(video, output, detections, encoder, rate, overlay=None):
                 encoded_frame = av.VideoFrame.from_ndarray(frame, format="bgr24")
                 container.mux(stream.encode(encoded_frame))
                 frame_index += 1
+                if frame_index == stop:
+                    break
                 ok, frame = capture.read()
+            if stop is not None and frame_index != stop:
+                raise RuntimeError(f"Video ended before frame {stop}")
             container.mux(stream.encode())
     finally:
         capture.release()

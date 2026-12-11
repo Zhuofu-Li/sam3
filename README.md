@@ -69,6 +69,19 @@ ls -lh ./weights/sam3.pt
 
 ## 常见问题
 
+### 用清晰框播种并检查传播漂移
+
+`propagate_cam_masks.py` 使用与上述检查脚本相同的像素 XYXY 和帧布局约定。以下命令选取索引中前三个有框的 cam_1 样本，从各自首个有效框开始处理最多 250 帧：
+
+```bash
+.runtime/venv/bin/python propagate_cam_masks.py "$INDEX" output/demo/run01 \
+  --checkpoint "$CKPT" --count 3 --frames 250
+```
+
+每条轨迹按框面积与局部清晰度对候选帧排序，选出能产生有效实例掩码的种子，在窗口内首末有效框之间双向传播。窗口外推由首末有效框限制；两框之间的 null 帧可以得到传播结果。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.35）时重新分割，通过同一阈值才用新 mask 重启传播。修正失败时该帧输出空 mask。发光区逐帧从当前原图和灯头 mask 提取。
+
+每个样本生成 `<ID>/{housing,emission}/原帧号.png`、`frames.csv` 和无声三栏 `preview.mp4`。预览依次显示原图检测框、局部灯头叠加、仅在发光区内的紫色试改色。CSV 按轨迹和传播顺序记录原帧号、boxes 下标、状态与修正前 IoU。使用 `--sample-id` 指定单一样本，`--start` 指定零基起始帧。图像分割器与视频跟踪器同时占用 GPU；首次运行可用一个短窗口检验。需要上游版本支持视频请求 `add_mask`。
+
 | 现象 | 处理 |
 | --- | --- |
 | CUDA 检查失败 | 先确认 `nvidia-smi` 能看到 GPU，且驱动支持 CUDA 12.8。容器或调度任务也需要分配 GPU。 |
