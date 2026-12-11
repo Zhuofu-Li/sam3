@@ -14,6 +14,45 @@ from inspect_cam_masks import emission_mask, frame_origin, make_segmenter, pixel
 from track_traffic_lights import write_video
 
 
+def index_samples(index, sample_id=None):
+    if "chunks" not in index:
+        yield from index["samples"]
+        return
+    grouped = {}
+    for chunk in index["chunks"]:
+        name = chunk["sample_id"]
+        if chunk["camera"] == "cam_1" and chunk["label"] == "traffic light":
+            if sample_id is None or name == sample_id:
+                grouped.setdefault(name, []).append(chunk)
+    for name, chunks in grouped.items():
+        head = chunks[0]
+        count = head["video_frames"]
+        tracks = {}
+        for c in sorted(chunks, key=lambda c: (c["chunk_index"], c["chunk_id"])):
+            if any(c[k] != head[k] for k in ("video_path","video_frames","width","height","fps")):
+                raise ValueError(f"Inconsistent video metadata for {name}")
+            begin, end = c["range"]
+            boxes, scores = c["boxes"], c["scores"]
+            if not (0 <= begin < end <= count and
+                    end-begin == c["num_frames"] == len(boxes) == len(scores)):
+                raise ValueError(f"Invalid half-open range or array lengths: {c['chunk_id']}")
+            obj = c["instance_id"]
+            if obj not in tracks:
+                tracks[obj] = dict(id=obj, label="traffic light", boxes=[None]*count,
+                                   range=[0,count], provenance={})
+            track = tracks[obj]
+            for i, (box, score) in enumerate(zip(boxes, scores, strict=True)):
+                f = begin+i
+                rank = (box is not None, float(score) if score is not None else -1)
+                prior = track["provenance"].get(f)
+                if prior is None or rank > prior[0]:
+                    track["boxes"][f] = box
+                    track["provenance"][f] = (rank, c["chunk_id"], i, score)
+        cam = {k:head[k] for k in ("video_path","width","height","fps")}
+        cam.update(frames=count, annotations={"rfdetr":list(tracks.values())})
+        yield {"sample_id":name,"cameras":{"cam_1":cam}}
+
+
 class Frames:
     def __init__(self, path, size):
         self.cap = cv2.VideoCapture(str(path))
@@ -175,33 +214,48 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
     with closing(Frames(video,(w,h))) as frames, (dest/"frames.csv").open("w",newline="") as file:
         log = csv.writer(file)
         log.writerow(["frame","id","boxes_index","status","detector_xyxy","pre_correction_iou",
-                      "housing_pixels","emission_pixels"])
+                      "housing_pixels","emission_pixels","chunk_id","detector_score"])
         for track in tracks:
             obj = track["id"]
             origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
             seq = track["boxes"]
             boxes = {origin+i:pixel_box(raw,w,h) for i,raw in enumerate(seq)
-                     if raw is not None and first <= origin+i < stop}
+                     if raw is not None and 0 <= origin+i < cam["frames"]}
+            bounds = (min(boxes), max(boxes)) if boxes else None
             for kind in ("housing","emission"):
                 (dest/str(obj)/kind).mkdir(parents=True)
             done = set()
             def record(f, mask, status, iou=None):
                 i = f-origin
                 index = i if 0<=i<len(seq) else "-"
+                chunk_id, score = "", ""
+                if "provenance" in track:
+                    entry = track["provenance"].get(i)
+                    chunk_id,index,score = entry[1:] if entry else ("","-","")
+                if status == "propagated" and not bounds[0] <= f <= bounds[1]:
+                    status = "extrapolated" if mask.any() else "not_visible"
                 areas = save_frame(dest,obj,f,frames.read(f),mask)
-                log.writerow([f,obj,index,status,boxes.get(f),iou,*areas])
+                log.writerow([f,obj,index,status,boxes.get(f),iou,*areas,chunk_id,score])
                 records[f].append((obj,index,boxes.get(f),status))
                 done.add(f)
 
-            for seed_frame in seed_candidates(frames,boxes):
+            inside = {f:b for f,b in boxes.items() if first <= f < stop}
+            candidates = seed_candidates(frames,inside)
+            outside = (f for f in boxes if f not in inside)
+            candidates.extend(sorted(outside, key=lambda f: max(first-f, f-stop+1, 0)))
+            for seed_frame in candidates:
                 mask = fresh_mask(frames.read(seed_frame),boxes[seed_frame],segment)
                 if box_iou(mask_rect(mask),boxes[seed_frame]) < args.iou:
                     continue
-                record(seed_frame,mask,"seed")
-                for step,end in ((-1,min(boxes)),(1,max(boxes))):
+                if first <= seed_frame < stop:
+                    record(seed_frame,mask,"seed")
+                for step,end in ((-1,first),(1,stop-1)):
+                    if (end-seed_frame)*step <= 0:
+                        continue
                     for f,pred,status,iou in propagate(tracker,video,obj,seed_frame,mask,end,step,
                                                         frames,boxes,segment,args.iou):
-                        record(f,pred,status,iou)
+                        if first <= f < stop:
+                            record(f,pred,status,iou)
                 break
             empty = np.zeros((h,w),bool)
             for f in range(first,stop):
@@ -216,7 +270,7 @@ def main():
     p.add_argument("output",type=Path,help="Parent of new per-sample output directories")
     p.add_argument("--sample-id")
     p.add_argument("--count",type=int,default=1,help="Number of eligible cam_1 samples")
-    p.add_argument("--start",type=int,help="Zero-based start; defaults to first valid box")
+    p.add_argument("--start",type=int,default=0,help="Zero-based output start (default 0)")
     p.add_argument("--frames",type=int,help="Maximum preview and mask frames per sample")
     p.add_argument("--checkpoint",type=Path,default=Path("weights/sam3.pt"))
     p.add_argument("--iou",type=float,default=.35)
@@ -226,7 +280,7 @@ def main():
     if not 0<a.iou<=1 or a.count<1 or (a.frames is not None and a.frames<1) or (a.start is not None and a.start<0):
         p.error("Invalid IoU threshold, sample count or frame window")
     with a.index.open(encoding="utf-8-sig") as file:
-        samples = json.load(file)["samples"]
+        samples = index_samples(json.load(file), a.sample_id)
     selected = []
     for sample in samples:
         name = sample["sample_id"]
@@ -246,9 +300,9 @@ def main():
                          if box is not None and 0 <= origin + i < cam["frames"])
         if not valid:
             continue
-        first = a.start if a.start is not None else min(valid)
+        first = a.start
         stop = min(cam["frames"], first+a.frames) if a.frames else cam["frames"]
-        if not any(first<=f<stop for f in valid):
+        if first >= stop:
             continue
         if Path(name).name!=name or name in ("",".",".."):
             raise ValueError("Invalid sample directory name")
@@ -256,7 +310,7 @@ def main():
         if len(selected)>=a.count:
             break
     if not selected:
-        p.error("No matching sample with boxes in the requested frame window")
+        p.error("No matching sample with usable boxes and a nonempty output window")
     if not a.checkpoint.is_file():
         p.error("Checkpoint file missing")
     from sam3.model_builder import build_sam3_video_predictor
