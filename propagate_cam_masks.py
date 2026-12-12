@@ -257,7 +257,11 @@ def render_preview(video, dest, records, first, stop):
     return write_video(video,dest/"preview.mp4",{},overlay=overlay,frame_range=(first,stop))
 
 
-def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
+def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *, timings=None):
+    if timings is None:
+        timings = {}
+    id_seconds = {}
+    timings["ids"] = id_seconds
     w,h = cam["width"],cam["height"]
     fps = float(cam["fps"])
     if not math.isfinite(fps) or fps <= 0:
@@ -287,7 +291,7 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
                                        if raw is not None and 0 <= origin+i < cam["frames"]}
         started = perf_counter()
         ranked = seed_candidates(frames, boxes_by_id, first, stop)
-        print(f"Seed scoring: {perf_counter()-started:.2f}s", flush=True)
+        timings["seed"] = perf_counter() - started
         for track in tracks:
             started = perf_counter()
             obj = track["id"]
@@ -339,14 +343,30 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
             for f in range(first,stop):
                 if f not in done:
                     record(f,empty,"no_seed" if f in boxes else "outside")
-            print(f"ID {obj}, tracking and PNG output: {perf_counter()-started:.2f}s", flush=True)
+            id_seconds[obj] = perf_counter() - started
     started = perf_counter()
     codec = render_preview(video,dest,records,first,stop)
-    print(f"Preview: {perf_counter()-started:.2f}s", flush=True)
+    timings["preview"] = perf_counter() - started
     return codec
 
 
+def print_timing_summary(summaries, elapsed):
+    lines = ["", "========== 运行耗时汇总 =========="]
+    for target, timings in summaries:
+        lines.extend(["", f"样本 {target.name}", f"种子评分：{timings['seed']:.2f} 秒",
+                      "目标 ID     跟踪与 PNG 写入（秒）"])
+        for obj, seconds in timings["ids"].items():
+            lines.append(f"{obj:>7}     {seconds:>10.2f}")
+        lines.extend([f"所有 ID 合计：{sum(timings['ids'].values()):.2f} 秒",
+                      f"预览生成：{timings['preview']:.2f} 秒",
+                      f"样本总耗时：{timings['total']:.2f} 秒",
+                      f"预览文件：{target / 'preview.mp4'}"])
+    lines.append(f"\n整次运行（含索引读取和模型加载）：{elapsed:.2f} 秒")
+    print("\n".join(lines), flush=True)
+
+
 def main():
+    run_started = perf_counter()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("index",type=Path)
     p.add_argument("output",type=Path,help="Parent of new per-sample output directories")
@@ -407,7 +427,10 @@ def main():
     tracker = build_sam3_video_predictor(checkpoint_path=str(a.checkpoint),gpus_to_use=[0],
                                          apply_temporal_disambiguation=False)
     a.output.mkdir(parents=True,exist_ok=True)
+    summaries = []
     for name,cam,tracks,first,stop in selected:
+        sample_started = perf_counter()
+        timings = {}
         target = a.output/name
         if target.exists():
             raise FileExistsError(f"Choose a fresh output directory: {target}")
@@ -418,9 +441,11 @@ def main():
             dest = Path(temp)/"result"
             dest.mkdir()
             print(f"{name}: frames [{first}, {stop})",flush=True)
-            run_sample(video,dest,cam,tracks,first,stop,a,segment,tracker)
+            run_sample(video,dest,cam,tracks,first,stop,a,segment,tracker,timings=timings)
             dest.rename(target)
-        print(target/"preview.mp4",flush=True)
+        timings["total"] = perf_counter() - sample_started
+        summaries.append((target, timings))
+    print_timing_summary(summaries, perf_counter() - run_started)
 
 
 if __name__=="__main__":
