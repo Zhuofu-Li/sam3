@@ -4,9 +4,10 @@ import csv
 import json
 import math
 from collections import deque
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 import cv2
 import numpy as np
@@ -96,65 +97,67 @@ def fresh_mask(image, box, segment):
     return mask
 
 
-def seed_candidates(frames, boxes):
-    scores = []
-    for f, box in boxes.items():
-        x, y, r, b = box
-        roi = frames.read(f)[y:b, x:r]
-        sharpness = cv2.Laplacian(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var()
-        scores.append((math.sqrt((r-x)*(b-y)) * math.log1p(float(sharpness)), f))
-    return [f for _, f in sorted(scores, reverse=True)]
+def seed_candidates(frames, boxes_by_id, first, stop):
+    by_frame = {}
+    scores = {obj: [] for obj in boxes_by_id}
+    for obj, boxes in boxes_by_id.items():
+        for f, box in boxes.items():
+            if first <= f < stop:
+                by_frame.setdefault(f, []).append((obj, box))
+    for f in sorted(by_frame):
+        image = frames.read(f)
+        for obj, (x, y, r, b) in by_frame[f]:
+            roi = image[y:b, x:r]
+            sharpness = cv2.Laplacian(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var()
+            scores[obj].append((math.sqrt((r-x)*(b-y)) * math.log1p(float(sharpness)), f))
+    return {obj: [f for _, f in sorted(values, reverse=True)] for obj, values in scores.items()}
 
 
-def propagate(tracker, video, obj, seed_frame, seed, end, step, frames, boxes, segment, threshold):
+def propagate(tracker, new_track, obj, seed_frame, seed, end, step, frames, boxes, segment, threshold):
     """Restart from the corrected mask so subsequent predictions use that correction."""
     import torch
 
     cursor, anchor = seed_frame, seed
     while cursor != end:
-        sid = tracker.handle_request(dict(type="start_session", resource_path=str(video),
-                                          offload_video_to_cpu=True))["session_id"]
-        try:
-            tracker.handle_request(dict(type="add_mask", session_id=sid, frame_index=cursor,
-                                        obj_id=obj, mask=torch.from_numpy(anchor)))
-            stream = tracker.handle_stream_request(dict(type="propagate_in_video", session_id=sid,
-                start_frame_index=cursor, max_frame_num_to_track=abs(end-cursor)+1,
-                propagation_direction="forward" if step == 1 else "backward",
-                force_tracker_propagation=True))
-            expected = cursor + step
-            with closing(stream):
-                for result in stream:
-                    f = int(result["frame_index"])
-                    if f == cursor:
-                        continue
-                    if f != expected:
-                        raise RuntimeError(f"Expected frame {expected}, got {f}")
-                    data = result["outputs"]
-                    ids = list(data["out_obj_ids"])
-                    mask = (np.asarray(data["out_binary_masks"][ids.index(obj)], dtype=bool)
-                            if obj in ids else np.zeros_like(anchor))
-                    if mask.shape != anchor.shape:
-                        raise ValueError(f"Unexpected tracker mask shape {mask.shape}")
-                    status, iou = "propagated", None
-                    if f in boxes:
-                        iou = box_iou(mask_rect(mask), boxes[f])
-                        if iou < threshold:
-                            corrected = fresh_mask(frames.read(f), boxes[f], segment)
-                            if box_iou(mask_rect(corrected), boxes[f]) >= threshold:
-                                mask, status = corrected, "reseed"
-                            else:
-                                mask, status = np.zeros_like(anchor), "rejected"
-                    yield f, mask, status, iou
-                    if f == end:
-                        return
-                    if status == "reseed":
-                        cursor, anchor = f, mask
-                        break
-                    expected += step
-                else:
-                    raise RuntimeError(f"Tracker ended before frame {end}")
-        finally:
-            tracker.handle_request(dict(type="close_session", session_id=sid))
+        sid = new_track()
+        tracker.handle_request(dict(type="add_mask", session_id=sid, frame_index=cursor,
+                                    obj_id=obj, mask=torch.from_numpy(anchor)))
+        stream = tracker.handle_stream_request(dict(type="propagate_in_video", session_id=sid,
+            start_frame_index=cursor, max_frame_num_to_track=abs(end-cursor)+1,
+            propagation_direction="forward" if step == 1 else "backward",
+            force_tracker_propagation=True))
+        expected = cursor + step
+        with closing(stream):
+            for result in stream:
+                f = int(result["frame_index"])
+                if f == cursor:
+                    continue
+                if f != expected:
+                    raise RuntimeError(f"Expected frame {expected}, got {f}")
+                data = result["outputs"]
+                ids = list(data["out_obj_ids"])
+                mask = (np.asarray(data["out_binary_masks"][ids.index(obj)], dtype=bool)
+                        if obj in ids else np.zeros_like(anchor))
+                if mask.shape != anchor.shape:
+                    raise ValueError(f"Unexpected tracker mask shape {mask.shape}")
+                status, iou = "propagated", None
+                if f in boxes:
+                    iou = box_iou(mask_rect(mask), boxes[f])
+                    if iou < threshold:
+                        corrected = fresh_mask(frames.read(f), boxes[f], segment)
+                        if box_iou(mask_rect(corrected), boxes[f]) >= threshold:
+                            mask, status = corrected, "reseed"
+                        else:
+                            mask, status = np.zeros_like(anchor), "rejected"
+                yield f, mask, status, iou
+                if f == end:
+                    return
+                if status == "reseed":
+                    cursor, anchor = f, mask
+                    break
+                expected += step
+            else:
+                raise RuntimeError(f"Tracker ended before frame {end}")
 
 
 def follows_recent_motion(frame, box, history):
@@ -261,16 +264,36 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
         raise ValueError("Indexed FPS must be positive to calculate extrapolation length")
     max_extra = math.floor(args.max_extrapolation_seconds * fps)
     records = {f: [] for f in range(first,stop)}
-    with closing(Frames(video,(w,h))) as frames, (dest/"frames.csv").open("w",newline="") as file:
+    with ExitStack() as resources, closing(Frames(video,(w,h))) as frames, (dest/"frames.csv").open("w",newline="") as file:
+        session_id = None
+
+        def new_track():
+            nonlocal session_id
+            if session_id is None:
+                session_id = tracker.handle_request(dict(type="start_session", resource_path=str(video),
+                                                         offload_video_to_cpu=True))["session_id"]
+                resources.callback(tracker.handle_request, dict(type="close_session", session_id=session_id))
+            else:
+                tracker.handle_request(dict(type="reset_session", session_id=session_id))
+            return session_id
+
         log = csv.writer(file)
         log.writerow(["frame","id","boxes_index","status","detector_xyxy","pre_correction_iou",
                       "housing_pixels","chunk_id","detector_score"])
+        boxes_by_id = {}
         for track in tracks:
+            origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
+            boxes_by_id[track["id"]] = {origin+i:pixel_box(raw,w,h) for i,raw in enumerate(track["boxes"])
+                                       if raw is not None and 0 <= origin+i < cam["frames"]}
+        started = perf_counter()
+        ranked = seed_candidates(frames, boxes_by_id, first, stop)
+        print(f"Seed scoring: {perf_counter()-started:.2f}s", flush=True)
+        for track in tracks:
+            started = perf_counter()
             obj = track["id"]
             origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
             seq = track["boxes"]
-            boxes = {origin+i:pixel_box(raw,w,h) for i,raw in enumerate(seq)
-                     if raw is not None and 0 <= origin+i < cam["frames"]}
+            boxes = boxes_by_id[obj]
             bounds = (min(boxes), max(boxes)) if boxes else None
             (dest/str(obj)/"housing").mkdir(parents=True)
             done = set()
@@ -286,10 +309,11 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
                 records[f].append((obj,index,boxes.get(f),status))
                 done.add(f)
 
-            inside = {f:b for f,b in boxes.items() if first <= f < stop}
-            candidates = seed_candidates(frames,inside)
-            outside = (f for f in boxes if f not in inside)
+            candidates = ranked[obj]
+            outside = (f for f in boxes if not first <= f < stop)
             candidates.extend(sorted(outside, key=lambda f: max(first-f, f-stop+1, 0)))
+            if bounds and (bounds[0] - max_extra >= stop or bounds[1] + max_extra < first):
+                candidates = []
             for seed_frame in candidates:
                 mask = fresh_mask(frames.read(seed_frame),boxes[seed_frame],segment)
                 if box_iou(mask_rect(mask),boxes[seed_frame]) < args.iou:
@@ -303,7 +327,7 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
                 for step,end,edge in ((-1,left,bounds[0]), (1,right,bounds[1])):
                     if (end-seed_frame)*step <= 0:
                         continue
-                    with closing(propagate(tracker,video,obj,seed_frame,mask,end,step,
+                    with closing(propagate(tracker,new_track,obj,seed_frame,mask,end,step,
                                            frames,boxes,segment,args.iou)) as results:
                         for f,pred,status,iou in check_extrapolation(
                                 results, seed_frame, mask, edge, boxes[edge], step,
@@ -315,7 +339,11 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker):
             for f in range(first,stop):
                 if f not in done:
                     record(f,empty,"no_seed" if f in boxes else "outside")
-    return render_preview(video,dest,records,first,stop)
+            print(f"ID {obj}, tracking and PNG output: {perf_counter()-started:.2f}s", flush=True)
+    started = perf_counter()
+    codec = render_preview(video,dest,records,first,stop)
+    print(f"Preview: {perf_counter()-started:.2f}s", flush=True)
+    return codec
 
 
 def main():
