@@ -71,6 +71,16 @@ def make_segmenter(checkpoint):
             masks, _, _ = model.predict_inst(state, box=prompt, multimask_output=False)
         return masks[0, y1-top:y2-top, x1-left:x2-left].astype(bool)
 
+    @torch.inference_mode()
+    def detect_lights(frame):
+        image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()):
+            state = processor.set_image(image)
+            result = processor.set_text_prompt(state=state, prompt="traffic light")
+        return list(zip(result["boxes"].float().cpu().tolist(),
+                        result["scores"].float().cpu().tolist(), strict=True))
+
+    segment.detect_lights = detect_lights
     return segment
 
 
