@@ -80,7 +80,19 @@ ls -lh ./weights/sam3.pt
 
 每条实例优先在输出窗口内按框面积与局部清晰度选择种子。窗口内缺少合格种子时，从窗口外按距离寻找。传播覆盖指定窗口，默认从第 0 帧到视频结束，可用 `--start` 和 `--frames` 缩短。首末有效框之外的非空结果标为 `extrapolated`，空预测标为 `not_visible`；这两类帧均缺少检测框核验。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.35）就尝试重新分割。CSV 中的 chunk_id、boxes_index 和 detector_score 可追溯提示来源。
 
-每个样本生成整灯二值 mask `<ID>/housing/原帧号.png`、`frames.csv` 和无声双栏 `preview.mp4`。左栏显示原图检测框，右栏显示局部整灯叠加。CSV 按轨迹和传播顺序记录原帧号、boxes 下标、状态与修正前 IoU。使用 `--sample-id` 指定单一样本，`--start` 指定零基起始帧。图像分割器与视频跟踪器同时占用 GPU；首次运行可用一个短窗口检验。需要上游版本支持视频请求 `add_mask`。
+每个样本默认生成每个 ID 的整灯二值掩码 `<ID>/housing.npz`、`frames.csv` 和无声双栏 `preview.mp4`。设置 `SAM3_INDEX` 后可省略索引位置参数。使用 `--mask-format png` 可恢复逐帧 PNG；批处理时加 `--no-preview` 跳过预览。首末有效框外默认每侧最多传播 1 秒，连续 5 帧不可信时提前停止。
+
+NPZ 按原视频帧号保存紧凑的二值区域，空帧恢复为全黑。读取一次后可反复按原视频零基帧号访问：
+
+```python
+from mask_archive import MaskArchive
+
+masks = MaskArchive("output/demo/run01/<样本ID>/<目标ID>/housing.npz")
+mask = masks[masks.first_frame]  # 原分辨率 H×W 的 bool 数组
+mask_255 = mask.astype("uint8") * 255
+```
+
+终端计时中的重分割时间已包含在跟踪时间内。掩码处理时间包含裁剪、位打包和保存。预览直接使用内存中的紧凑掩码。
 
 | 现象 | 处理 |
 | --- | --- |
