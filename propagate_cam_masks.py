@@ -279,7 +279,8 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
     fps = float(cam["fps"])
     if not math.isfinite(fps) or fps <= 0:
         raise ValueError("Indexed FPS must be positive to calculate extrapolation length")
-    max_extra = math.floor(args.max_extrapolation_seconds * fps)
+    max_extra = (cam["frames"] if args.max_extrapolation_seconds is None
+                 else math.floor(args.max_extrapolation_seconds * fps))
     records = {f: [] for f in range(first,stop)}
     save_png = args.mask_format == "png"
     timings["format"] = args.mask_format.upper()
@@ -445,8 +446,8 @@ def main():
     p.add_argument("--frames",type=int,help="Maximum preview and mask frames per sample")
     p.add_argument("--checkpoint",type=Path,default=Path("weights/sam3.pt"))
     p.add_argument("--iou",type=float,default=.35)
-    p.add_argument("--max-extrapolation-seconds", type=float, default=3.0,
-                   help="Maximum seconds to extrapolate past each end of the RF-DETR boxes (default: 3; 0 disables)")
+    p.add_argument("--max-extrapolation-seconds", type=float,
+                   help="Optional time limit per side beyond RF-DETR boxes (default: unlimited, 0 disables extrapolation)")
     p.add_argument("--max-untrusted-frames", type=int, default=5,
                    help="Stop a tail after this many consecutive empty or unstable masks (default: 5)")
     p.add_argument("--layout",choices=["auto","video","range"],default="auto")
@@ -468,8 +469,8 @@ def main():
         a.count = 1 if a.sample_id else len(devices) or 1
     if not 0<a.iou<=1 or a.count<1 or (a.frames is not None and a.frames<1) or (a.start is not None and a.start<0):
         p.error("Invalid IoU threshold, sample count or frame window")
-    if (not math.isfinite(a.max_extrapolation_seconds) or a.max_extrapolation_seconds < 0
-            or a.max_untrusted_frames < 1):
+    limit = a.max_extrapolation_seconds
+    if (limit is not None and (not math.isfinite(limit) or limit < 0)) or a.max_untrusted_frames < 1:
         p.error("Extrapolation seconds must be finite and nonnegative; untrusted frames must be positive")
     with a.index.open(encoding="utf-8-sig") as file:
         samples = index_samples(json.load(file), a.sample_id)
