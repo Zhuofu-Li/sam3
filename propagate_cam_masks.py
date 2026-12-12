@@ -7,7 +7,6 @@ import multiprocessing
 import os
 from collections import deque
 from contextlib import ExitStack, closing
-from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -97,64 +96,6 @@ def box_iou(a, b):
     l, t, u, v = b
     inter = max(0, min(r,u)-max(x,l)) * max(0, min(s,v)-max(y,t))
     return inter / max(1, (r-x)*(s-y)+(u-l)*(v-t)-inter)
-
-
-def same_light(a, b):
-    if box_iou(a, b) >= .3:
-        return True
-    for axis in (0, 1):
-        u, v = a[axis+2]-a[axis], b[axis+2]-b[axis]
-        delta = abs(a[axis]+a[axis+2]-b[axis]-b[axis+2]) / 2
-        if max(u, v) > 3*min(u, v) or delta > .35*max(u, v):
-            return False
-    return True
-
-
-def link_detections(chains, f, detections, interval):
-    """One-to-one association, allowing one missed sampling point."""
-    edges = []
-    for i, chain in enumerate(chains):
-        last = next(reversed(chain))
-        if f-last > 2*interval:
-            continue
-        a = chain[last][0]
-        for j, (b, _) in enumerate(detections):
-            overlap = box_iou(a, b)
-            if overlap >= .15 or same_light(a, b):
-                edges.append((-overlap, f-last, i, j))
-    used = set()
-    for _, _, i, j in sorted(edges):
-        if j not in used and f not in chains[i]:
-            chains[i][f] = detections[j]
-            used.add(j)
-    chains.extend({f: det} for j, det in enumerate(detections) if j not in used)
-
-
-def extra_tracks(frames, segment, known, interval, timings):
-    # Run after RF propagation so a missing RF box can still match a tracked mask.
-    started = perf_counter()
-    chains = []
-    for f in known:
-        image = frames.read(f)
-        h, w = image.shape[:2]
-        detections = []
-        for raw, score in sorted(segment.detect_lights(image), key=lambda d: -d[1]):
-            try:
-                box = pixel_box(raw, w, h)
-            except ValueError:
-                continue
-            if not any(same_light(box, other) for other, _ in detections):
-                detections.append((box, score))
-        link_detections(chains, f, detections, interval)
-    timings["scan"] = perf_counter() - started
-    for chain in sorted(chains, key=len, reverse=True):
-        started = perf_counter()
-        duplicate = any(same_light(box, other) for f, (box, _) in chain.items()
-                        for other in known[f])
-        timings["scan"] += perf_counter() - started
-        if len(chain) < 2 or duplicate:
-            continue
-        yield {"detections": chain}
 
 
 def fresh_mask(image, box, segment):
@@ -297,24 +238,22 @@ def render_preview(video, dest, records, first, stop):
         h,w = image.shape[:2]
         full, housing = image.copy(), image.copy()
         rects, labels = [], []
-        for obj, i, box, status, rect, packed, source in records[f]:
-            extra = source == "sam3"
-            color = (0,155,255) if extra else (50,230,60)
-            label = f"{'SAM3' if extra else 'RF-DETR'} ID {obj} i={i} {status}"
+        for obj, i, box, status, rect, packed in records[f]:
+            label = f"ID {obj} i={i} {status}"
             if box:
                 x,y,r,b = box
-                cv2.rectangle(full,(x,y),(r-1,b-1),color,2)
-                cv2.putText(full,str(obj),(x,max(14,y-2)),0,.55,color,1)
+                cv2.rectangle(full,(x,y),(r-1,b-1),(0,230,255),2)
+                cv2.putText(full,str(obj),(x,max(14,y-2)),0,.55,(0,230,255),1)
                 rects.append(box)
             if status == "outside":
                 continue
-            labels.append((label,color))
+            labels.append(label)
             if rect:
                 x,y,r,b = rect
                 mask = np.unpackbits(packed, count=(b-y)*(r-x)).reshape(b-y,r-x).view(bool)
                 rects.append(rect)
                 region = housing[y:b,x:r]
-                region[mask] = .35 * region[mask] + .65 * np.asarray(color)
+                region[mask] = .35 * region[mask] + .65 * np.asarray((255, 190, 0))
         if rects:
             x = max(0,min(q[0] for q in rects)-20)
             y = max(0,min(q[1] for q in rects)-20)
@@ -322,12 +261,12 @@ def render_preview(video, dest, records, first, stop):
             b = min(h,max(q[3] for q in rects)+20)
             housing = housing[y:b,x:r]
         pw = w//2
-        for k,(canvas,title) in enumerate(((full,"Detections"),(housing,"Housing"))):
+        for k,(canvas,title) in enumerate(((full,"RF-DETR"),(housing,"Housing"))):
             left,right = k*pw, pw if k == 0 else w
             image[:,left:right] = fit(canvas,right-left,h)
             cv2.putText(image,f"{title}  f={f}",(left+3,18),0,.49,(255,255,255),1,cv2.LINE_AA)
-        for j,(label,color) in enumerate(labels):
-            cv2.putText(image,label,(3,h-6-16*j),0,.43,color,1,cv2.LINE_AA)
+        for j,label in enumerate(labels):
+            cv2.putText(image,label,(3,h-6-16*j),0,.43,(255,255,255),1,cv2.LINE_AA)
     return write_video(video,dest/"preview.mp4",{},overlay=overlay,frame_range=(first,stop))
 
 
@@ -360,7 +299,7 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
 
         log = csv.writer(file)
         log.writerow(["frame","id","boxes_index","status","detector_xyxy","pre_correction_iou",
-                      "housing_pixels","chunk_id","detector_score","source"])
+                      "housing_pixels","chunk_id","detector_score"])
         boxes_by_id = {}
         for track in tracks:
             origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
@@ -369,48 +308,13 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
         started = perf_counter()
         ranked = seed_candidates(frames, boxes_by_id, first, stop)
         timings["seed"] = perf_counter() - started
-        known = {}
-        extras = ()
-        added = []
-        if args.supplement:
-            known = {f: [] for f in range(first, stop, args.supplement_interval)}
-            for boxes in boxes_by_id.values():
-                for f in known:
-                    if f in boxes:
-                        known[f].append(boxes[f])
-            extras = extra_tracks(frames, segment, known, args.supplement_interval, timings)
-        extra_seconds = 0.0
-        for track in chain(tracks, extras):
+        for track in tracks:
             started = perf_counter()
-            source = "sam3" if "detections" in track else "rfdetr"
-            if source == "sam3":
-                obj = max(boxes_by_id, default=0) + 1 + len(added)
-                detections = track["detections"]
-                boxes = {f: det[0] for f, det in detections.items()}
-                candidates = seed_candidates(frames, {obj: boxes}, first, stop)[obj]
-            else:
-                obj = track["id"]
-                origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
-                boxes = boxes_by_id[obj]
-                candidates = ranked[obj]
-                outside = (f for f in boxes if not first <= f < stop)
-                candidates.extend(sorted(outside, key=lambda f: max(first-f, f-stop+1, 0)))
+            obj = track["id"]
+            origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
+            seq = track["boxes"]
+            boxes = boxes_by_id[obj]
             bounds = (min(boxes), max(boxes)) if boxes else None
-            if bounds and (bounds[0] - max_extra >= stop or bounds[1] + max_extra < first):
-                candidates = []
-            seed = None
-            for seed_frame in candidates:
-                mask = fresh_mask(frames.read(seed_frame),boxes[seed_frame],segment)
-                if box_iou(mask_rect(mask),boxes[seed_frame]) >= args.iou:
-                    seed = mask
-                    break
-            if source == "sam3":
-                if seed is None:
-                    extra_seconds += perf_counter() - started
-                    continue
-                added.append(obj)
-                for f, box in boxes.items():
-                    known[f].append(box)
             folder = dest / str(obj)
             folder.mkdir()
             if save_png:
@@ -424,15 +328,12 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
             def record(f, mask, status, iou=None):
                 nonlocal storage_seconds, record_seconds
                 record_started = perf_counter()
-                index, chunk_id, score = "-", "", ""
-                if source == "sam3":
-                    if f in detections:
-                        score = detections[f][1]
-                else:
-                    i = f-origin
-                    index = i if 0<=i<len(track["boxes"]) else "-"
-                    if "provenance" in track:
-                        chunk_id,index,score = track["provenance"].get(i, ("","-",""))
+                i = f-origin
+                index = i if 0<=i<len(seq) else "-"
+                chunk_id, score = "", ""
+                if "provenance" in track:
+                    entry = track["provenance"].get(i)
+                    chunk_id,index,score = entry if entry else ("","-","")
                 storage_start = perf_counter()
                 if save_png:
                     save_frame(dest,obj,f,mask)
@@ -448,29 +349,38 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                             packed = np.packbits(roi)
                 entries[f-first] = (rect, packed)
                 storage_seconds += perf_counter() - storage_start
-                if rect and f in known:
-                    known[f].append(rect)
-                log.writerow([f,obj,index,status,boxes.get(f),iou,pixels,chunk_id,score,source])
+                log.writerow([f,obj,index,status,boxes.get(f),iou,pixels,chunk_id,score])
                 if not args.no_preview:
-                    records[f].append((obj,index,boxes.get(f),status,rect,packed,source))
+                    records[f].append((obj,index,boxes.get(f),status,rect,packed))
                 done.add(f)
                 record_seconds += perf_counter() - record_started
 
-            if seed is not None:
+            candidates = ranked[obj]
+            outside = (f for f in boxes if not first <= f < stop)
+            candidates.extend(sorted(outside, key=lambda f: max(first-f, f-stop+1, 0)))
+            if bounds and (bounds[0] - max_extra >= stop or bounds[1] + max_extra < first):
+                candidates = []
+            for seed_frame in candidates:
+                mask = fresh_mask(frames.read(seed_frame),boxes[seed_frame],segment)
+                if box_iou(mask_rect(mask),boxes[seed_frame]) < args.iou:
+                    continue
                 if first <= seed_frame < stop:
-                    record(seed_frame,seed,"seed")
+                    record(seed_frame,mask,"seed")
                 left = max(first, bounds[0] - max_extra)
                 right = min(stop - 1, bounds[1] + max_extra)
+                if left > right:
+                    break
                 for step,end,edge in ((-1,left,bounds[0]), (1,right,bounds[1])):
                     if (end-seed_frame)*step <= 0:
                         continue
-                    with closing(propagate(tracker,new_track,obj,seed_frame,seed,end,step,
+                    with closing(propagate(tracker,new_track,obj,seed_frame,mask,end,step,
                                            frames,boxes,segment,args.iou,stats)) as results:
                         for f,pred,status,iou in check_extrapolation(
-                                results, seed_frame, seed, edge, boxes[edge], step,
+                                results, seed_frame, mask, edge, boxes[edge], step,
                                 args.max_untrusted_frames):
                             if first <= f < stop:
                                 record(f,pred,status,iou)
+                break
             empty = np.zeros((h,w),bool)
             for f in range(first,stop):
                 if f not in done:
@@ -483,12 +393,6 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                 record_seconds += write_time
             total = perf_counter() - started
             id_seconds[obj] = (total - record_seconds, storage_seconds, total)
-            if source == "sam3":
-                extra_seconds += total
-    if args.supplement:
-        report = dict(added_ids=added, sampled_frames=len(known), scan_seconds=timings["scan"],
-                      processing_seconds=extra_seconds)
-        (dest/"supplement.json").write_text(json.dumps(report, indent=2), encoding="utf8")
     if args.no_preview:
         timings["preview"] = 0.0
         return None
@@ -525,25 +429,6 @@ def print_timing_summary(summaries, elapsed):
     print("\n".join(lines), flush=True)
 
 
-def supplement_summary(args, selected):
-    if not args.supplement:
-        return
-    count = 0
-    scan = process = 0.0
-    lines = ["", "========== SAM3 补测汇总 =========="]
-    for name, *_ in selected:
-        report = json.loads((args.output/name/"supplement.json").read_text(encoding="utf8"))
-        ids = report["added_ids"]
-        count += len(ids)
-        scan += report["scan_seconds"]
-        process += report["processing_seconds"]
-        lines.append(f"{name}  采样 {report['sampled_frames']} 帧  新增 {len(ids)} 个 ID {ids}  "
-                     f"检测去重 {report['scan_seconds']:.2f}s  候选验证及新增轨迹处理 {report['processing_seconds']:.2f}s")
-    lines.append(f"共新增 {count} 个目标，检测去重 {scan:.2f}s，候选验证及新增轨迹处理 {process:.2f}s，"
-                 f"各样本累计 {scan+process:.2f}s（不含预览）")
-    print("\n".join(lines), flush=True)
-
-
 def main():
     run_started = perf_counter()
     p = argparse.ArgumentParser(description=__doc__)
@@ -553,8 +438,6 @@ def main():
     p.add_argument("output",type=Path,help="Parent of new per-sample output directories")
     p.add_argument("--mask-format", choices=("npz", "png"), default="npz")
     p.add_argument("--no-preview", action="store_true", help="Skip preview video encoding")
-    p.add_argument("--supplement", action="store_true", help="Search for additional traffic lights with SAM3")
-    p.add_argument("--supplement-interval", type=int, default=10, help="Frames between full-image scans (default 10)")
     p.add_argument("--sample-id")
     p.add_argument("--count",type=int,help="Number of eligible cam_1 samples (default: one per GPU)")
     p.add_argument("--gpus",type=int,nargs="+",help="GPU indices within the visible devices, e.g. --gpus 0 1 2")
@@ -569,8 +452,6 @@ def main():
     p.add_argument("--layout",choices=["auto","video","range"],default="auto")
     p.add_argument("--frame-offset",type=int,default=0)
     a = p.parse_args()
-    if a.supplement_interval < 1:
-        p.error("--supplement-interval must be positive")
     devices = []
     if a.gpus:
         if min(a.gpus)<0 or len(set(a.gpus)) != len(a.gpus):
@@ -628,8 +509,7 @@ def main():
         p.error("Checkpoint file missing")
     del samples
     if not devices:
-        run_batch(a, selected, run_started)
-        return supplement_summary(a, selected)
+        return run_batch(a, selected, run_started)
     if len({s[0] for s in selected}) != len(selected):
         p.error("Duplicate sample IDs in GPU batch")
     if len(selected) < min(len(devices), a.count):
@@ -653,7 +533,6 @@ def main():
     failed = [gpu for gpu, proc in zip(devices, workers) if proc.exitcode]
     if failed:
         raise SystemExit(f"Failed GPU workers: {failed}")
-    supplement_summary(a, selected)
     print(f"全部 {len(selected)} 个样本并行总耗时 {perf_counter()-run_started:.2f} 秒")
 
 
