@@ -3,6 +3,7 @@ import argparse
 import csv
 import json
 import math
+import multiprocessing
 import os
 from collections import deque
 from contextlib import ExitStack, closing
@@ -16,6 +17,11 @@ import numpy as np
 from inspect_cam_masks import frame_origin, make_segmenter, pixel_box
 from track_traffic_lights import write_video
 from mask_archive import save_masks
+
+DEFAULT_INDEX = (
+    "/home/dataset/data/style_change/home/wlz/private_repro/lololololol/phase2/"
+    "outputs/data_preprocess/detect/rfdetr_traffic_light_xxlarge_exp4/split_chunks/chunks.json"
+)
 
 
 def index_samples(index, sample_id=None):
@@ -427,13 +433,14 @@ def main():
     run_started = perf_counter()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("index", type=Path, nargs="?",
-                   default=os.environ.get("SAM3_INDEX", "chunks.json"),
-                   help="JSON index (default: SAM3_INDEX or chunks.json)")
+                   default=os.environ.get("SAM3_INDEX") or DEFAULT_INDEX,
+                   help=f"JSON index (default: SAM3_INDEX or {DEFAULT_INDEX})")
     p.add_argument("output",type=Path,help="Parent of new per-sample output directories")
     p.add_argument("--mask-format", choices=("npz", "png"), default="npz")
     p.add_argument("--no-preview", action="store_true", help="Skip preview video encoding")
     p.add_argument("--sample-id")
-    p.add_argument("--count",type=int,default=1,help="Number of eligible cam_1 samples")
+    p.add_argument("--count",type=int,help="Number of eligible cam_1 samples (default: one per GPU)")
+    p.add_argument("--gpus",type=int,nargs="+",help="GPU indices within the visible devices, e.g. --gpus 0 1 2")
     p.add_argument("--start",type=int,default=0,help="Zero-based output start (default 0)")
     p.add_argument("--frames",type=int,help="Maximum preview and mask frames per sample")
     p.add_argument("--checkpoint",type=Path,default=Path("weights/sam3.pt"))
@@ -445,6 +452,20 @@ def main():
     p.add_argument("--layout",choices=["auto","video","range"],default="auto")
     p.add_argument("--frame-offset",type=int,default=0)
     a = p.parse_args()
+    devices = []
+    if a.gpus:
+        if min(a.gpus)<0 or len(set(a.gpus)) != len(a.gpus):
+            p.error("GPU indices must be distinct and nonnegative")
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if visible is None:
+            devices = list(map(str, a.gpus))
+        else:
+            pool = [s.strip() for s in visible.split(",") if s.strip() and s.strip() != "-1"]
+            if max(a.gpus) >= len(pool):
+                p.error("GPU index outside CUDA_VISIBLE_DEVICES")
+            devices = [pool[i] for i in a.gpus]
+    if a.count is None:
+        a.count = 1 if a.sample_id else len(devices) or 1
     if not 0<a.iou<=1 or a.count<1 or (a.frames is not None and a.frames<1) or (a.start is not None and a.start<0):
         p.error("Invalid IoU threshold, sample count or frame window")
     if (not math.isfinite(a.max_extrapolation_seconds) or a.max_extrapolation_seconds < 0
@@ -475,6 +496,8 @@ def main():
         stop = min(cam["frames"], first+a.frames) if a.frames else cam["frames"]
         if first >= stop:
             continue
+        if devices and not a.sample_id and not any(first <= f < stop for f in valid):
+            continue
         if Path(name).name!=name or name in ("",".",".."):
             raise ValueError("Invalid sample directory name")
         selected.append((name,cam,tracks,first,stop))
@@ -485,6 +508,37 @@ def main():
     if not a.checkpoint.is_file():
         p.error("Checkpoint file missing")
     del samples
+    if not devices:
+        return run_batch(a, selected, run_started)
+    if len({s[0] for s in selected}) != len(selected):
+        p.error("Duplicate sample IDs in GPU batch")
+    if len(selected) < min(len(devices), a.count):
+        p.error(f"Only {len(selected)} eligible samples in this frame window")
+    ctx = multiprocessing.get_context("spawn")
+    workers = []
+    try:
+        for i, device in enumerate(devices[:len(selected)]):
+            batch = selected[i::len(devices)]
+            print(f"GPU {device} -> {', '.join(s[0] for s in batch)}", flush=True)
+            proc = ctx.Process(target=run_batch, args=(a, batch, run_started, device))
+            proc.start()
+            workers.append(proc)
+        for proc in workers:
+            proc.join()
+    finally:
+        for proc in workers:
+            if proc.is_alive():
+                proc.terminate()
+            proc.join()
+    failed = [gpu for gpu, proc in zip(devices, workers) if proc.exitcode]
+    if failed:
+        raise SystemExit(f"Failed GPU workers: {failed}")
+    print(f"全部 {len(selected)} 个样本并行总耗时 {perf_counter()-run_started:.2f} 秒")
+
+
+def run_batch(a, selected, run_started, device=None):
+    if device is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = device
     from sam3.model_builder import build_sam3_video_predictor
     segment = make_segmenter(a.checkpoint)
     tracker = build_sam3_video_predictor(checkpoint_path=str(a.checkpoint),gpus_to_use=[0],
