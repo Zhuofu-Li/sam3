@@ -94,19 +94,6 @@ mask_255 = mask.astype("uint8") * 255
 
 终端计时中的重分割时间已包含在跟踪时间内。掩码处理时间包含裁剪、位打包和保存。预览直接使用内存中的紧凑掩码。
 
-### 可选的 SAM3 红绿灯补测
-
-默认关闭。在已选中的视频窗口内，从起始帧开始每 10 帧用 `traffic light` 做一次全图检测。三卡各跑一个样本的前 250 帧可用以下命令。权重默认位于 `weights/sam3.pt`，也可以传入 `--checkpoint`。
-
-```bash
-.runtime/venv/bin/python propagate_cam_masks.py "output/demo/$(date +%Y%m%d_%H%M%S)" \
-  --gpus 0 1 2 --count 3 --frames 250 --supplement --supplement-interval 10
-```
-
-候选必须在三个连续采样点中至少出现两次。若同帧匹配已有检测框或传播掩码外接框，整条候选轨迹会被过滤。通过种子分割检查后才分配新 ID，沿用双向传播和纠偏。短暂出现、移动过快或紧邻其他灯的目标可能漏掉。补测不会搜索索引之外的视频。
-
-预览左栏仅在有检测框时画框，右栏显示逐帧掩码。绿色表示 RF-DETR，橙色表示 SAM3 新增。可通过 `frames.csv` 的 `source` 列区分 `rfdetr` 和 `sam3`。补测结果写入每个样本的 `supplement.json`，终端最后汇总各样本新增 ID、检测去重时间、候选验证和新增轨迹处理时间。累计用时包含并行重叠部分，新增轨迹耗时已计入 ID 总计。
-
 | 现象 | 处理 |
 | --- | --- |
 | CUDA 检查失败 | 先确认 `nvidia-smi` 能看到 GPU，且驱动支持 CUDA 12.8。容器或调度任务也需要分配 GPU。 |
