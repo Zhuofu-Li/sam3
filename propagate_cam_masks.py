@@ -301,17 +301,24 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
             bounds = (min(boxes), max(boxes)) if boxes else None
             (dest/str(obj)/"housing").mkdir(parents=True)
             done = set()
+            png_seconds = 0.0
+            record_seconds = 0.0
             def record(f, mask, status, iou=None):
+                nonlocal png_seconds, record_seconds
+                record_started = perf_counter()
                 i = f-origin
                 index = i if 0<=i<len(seq) else "-"
                 chunk_id, score = "", ""
                 if "provenance" in track:
                     entry = track["provenance"].get(i)
                     chunk_id,index,score = entry if entry else ("","-","")
+                png_started = perf_counter()
                 save_frame(dest,obj,f,mask)
+                png_seconds += perf_counter() - png_started
                 log.writerow([f,obj,index,status,boxes.get(f),iou,int(mask.sum()),chunk_id,score])
                 records[f].append((obj,index,boxes.get(f),status))
                 done.add(f)
+                record_seconds += perf_counter() - record_started
 
             candidates = ranked[obj]
             outside = (f for f in boxes if not first <= f < stop)
@@ -343,7 +350,8 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
             for f in range(first,stop):
                 if f not in done:
                     record(f,empty,"no_seed" if f in boxes else "outside")
-            id_seconds[obj] = perf_counter() - started
+            total = perf_counter() - started
+            id_seconds[obj] = (total - record_seconds, png_seconds, total)
     started = perf_counter()
     codec = render_preview(video,dest,records,first,stop)
     timings["preview"] = perf_counter() - started
@@ -351,17 +359,27 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
 
 
 def print_timing_summary(summaries, elapsed):
+    def percent(part, whole):
+        return 100 * part / whole if whole else 0.0
+
     lines = ["", "========== 运行耗时汇总 =========="]
+    run_png = 0.0
     for target, timings in summaries:
         lines.extend(["", f"样本 {target.name}", f"种子评分：{timings['seed']:.2f} 秒",
-                      "目标 ID     跟踪与 PNG 写入（秒）"])
-        for obj, seconds in timings["ids"].items():
-            lines.append(f"{obj:>7}     {seconds:>10.2f}")
-        lines.extend([f"所有 ID 合计：{sum(timings['ids'].values()):.2f} 秒",
+                      "目标 ID     跟踪处理(s)   PNG写入(s)   记录开销(s)   ID总计(s)   PNG占ID"])
+        sample_png = 0.0
+        for obj, (tracking, png, total) in timings["ids"].items():
+            lines.append(f"{obj:>7}     {tracking:>10.2f}   {png:>10.2f}   "
+                         f"{max(0.0, total-tracking-png):>10.2f}   {total:>9.2f}   {percent(png,total):>5.1f}%")
+            sample_png += png
+        run_png += sample_png
+        lines.extend([f"所有 ID 合计：{sum(t[2] for t in timings['ids'].values()):.2f} 秒",
+                      f"PNG 写入合计：{sample_png:.2f} 秒，占样本总耗时 {percent(sample_png,timings['total']):.1f}%",
                       f"预览生成：{timings['preview']:.2f} 秒",
                       f"样本总耗时：{timings['total']:.2f} 秒",
                       f"预览文件：{target / 'preview.mp4'}"])
     lines.append(f"\n整次运行（含索引读取和模型加载）：{elapsed:.2f} 秒")
+    lines.append(f"整次 PNG 写入：{run_png:.2f} 秒，占整次运行 {percent(run_png,elapsed):.1f}%")
     print("\n".join(lines), flush=True)
 
 
