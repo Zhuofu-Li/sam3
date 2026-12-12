@@ -80,7 +80,7 @@ ls -lh ./weights/sam3.pt
 
 每条实例优先在输出窗口内按框面积与局部清晰度选择种子。窗口内缺少合格种子时，从窗口外按距离寻找。传播覆盖指定窗口，默认从第 0 帧到视频结束，可用 `--start` 和 `--frames` 缩短。首末有效框之外的非空结果标为 `extrapolated`，空预测标为 `not_visible`；这两类帧均缺少检测框核验。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.35）就尝试重新分割。CSV 中的 chunk_id、boxes_index 和 detector_score 可追溯提示来源。
 
-每个样本默认生成每个 ID 的整灯二值掩码 `<ID>/housing.npz`、`frames.csv` 和无声双栏 `preview.mp4`。设置 `SAM3_INDEX` 后可省略索引位置参数。使用 `--mask-format png` 可恢复逐帧 PNG；批处理时加 `--no-preview` 跳过预览。首末有效框外默认每侧最多传播 1 秒，连续 5 帧不可信时提前停止。
+每个样本默认生成每个 ID 的整灯二值掩码 `<ID>/housing.npz`、`frames.csv` 和无声双栏 `preview.mp4`。设置 `SAM3_INDEX` 后可省略索引位置参数。使用 `--mask-format png` 可恢复逐帧 PNG；批处理时加 `--no-preview` 跳过预览。首末有效框外默认每侧最多传播 3 秒，连续 5 帧不可信时提前停止。
 
 NPZ 按原视频帧号保存紧凑的二值区域，空帧恢复为全黑。读取一次后可反复按原视频零基帧号访问：
 
