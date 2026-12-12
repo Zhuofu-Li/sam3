@@ -3,6 +3,7 @@ import argparse
 import csv
 import json
 import math
+import os
 from collections import deque
 from contextlib import ExitStack, closing
 from pathlib import Path
@@ -14,6 +15,7 @@ import numpy as np
 
 from inspect_cam_masks import frame_origin, make_segmenter, pixel_box
 from track_traffic_lights import write_video
+from mask_archive import save_masks
 
 
 def index_samples(index, sample_id=None):
@@ -79,7 +81,7 @@ class Frames:
 
 
 def mask_rect(mask):
-    x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
+    x, y, w, h = cv2.boundingRect(mask.view(np.uint8))
     return x, y, x+w, y+h
 
 
@@ -113,7 +115,7 @@ def seed_candidates(frames, boxes_by_id, first, stop):
     return {obj: [f for _, f in sorted(values, reverse=True)] for obj, values in scores.items()}
 
 
-def propagate(tracker, new_track, obj, seed_frame, seed, end, step, frames, boxes, segment, threshold):
+def propagate(tracker, new_track, obj, seed_frame, seed, end, step, frames, boxes, segment, threshold, stats):
     """Restart from the corrected mask so subsequent predictions use that correction."""
     import torch
 
@@ -134,6 +136,7 @@ def propagate(tracker, new_track, obj, seed_frame, seed, end, step, frames, boxe
                     continue
                 if f != expected:
                     raise RuntimeError(f"Expected frame {expected}, got {f}")
+                stats["frames"] += 1
                 data = result["outputs"]
                 ids = list(data["out_obj_ids"])
                 mask = (np.asarray(data["out_binary_masks"][ids.index(obj)], dtype=bool)
@@ -144,7 +147,10 @@ def propagate(tracker, new_track, obj, seed_frame, seed, end, step, frames, boxe
                 if f in boxes:
                     iou = box_iou(mask_rect(mask), boxes[f])
                     if iou < threshold:
+                        correction_start = perf_counter()
                         corrected = fresh_mask(frames.read(f), boxes[f], segment)
+                        stats["corrections"] += 1
+                        stats["correction_time"] += perf_counter() - correction_start
                         if box_iou(mask_rect(corrected), boxes[f]) >= threshold:
                             mask, status = corrected, "reseed"
                         else:
@@ -226,7 +232,7 @@ def render_preview(video, dest, records, first, stop):
         h,w = image.shape[:2]
         full, housing = image.copy(), image.copy()
         rects, labels = [], []
-        for obj, i, box, status in records[f]:
+        for obj, i, box, status, rect, packed in records[f]:
             label = f"ID {obj} i={i} {status}"
             if box:
                 x,y,r,b = box
@@ -236,11 +242,12 @@ def render_preview(video, dest, records, first, stop):
             if status == "outside":
                 continue
             labels.append(label)
-            path = dest / str(obj) / "housing" / f"{f:06d}.png"
-            mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE) > 0
-            if mask.any():
-                rects.append(mask_rect(mask))
-                housing[mask] = .35 * housing[mask] + .65 * np.asarray((255, 190, 0))
+            if rect:
+                x,y,r,b = rect
+                mask = np.unpackbits(packed, count=(b-y)*(r-x)).reshape(b-y,r-x).view(bool)
+                rects.append(rect)
+                region = housing[y:b,x:r]
+                region[mask] = .35 * region[mask] + .65 * np.asarray((255, 190, 0))
         if rects:
             x = max(0,min(q[0] for q in rects)-20)
             y = max(0,min(q[1] for q in rects)-20)
@@ -268,6 +275,9 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
         raise ValueError("Indexed FPS must be positive to calculate extrapolation length")
     max_extra = math.floor(args.max_extrapolation_seconds * fps)
     records = {f: [] for f in range(first,stop)}
+    save_png = args.mask_format == "png"
+    timings["format"] = args.mask_format.upper()
+    timings["stats"] = {}
     with ExitStack() as resources, closing(Frames(video,(w,h))) as frames, (dest/"frames.csv").open("w",newline="") as file:
         session_id = None
 
@@ -299,12 +309,18 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
             seq = track["boxes"]
             boxes = boxes_by_id[obj]
             bounds = (min(boxes), max(boxes)) if boxes else None
-            (dest/str(obj)/"housing").mkdir(parents=True)
+            folder = dest / str(obj)
+            folder.mkdir()
+            if save_png:
+                (folder / "housing").mkdir()
+            entries = [(None, None)] * (stop-first)
+            stats = {"frames": 0, "corrections": 0, "correction_time": 0.0}
+            timings["stats"][obj] = stats
             done = set()
-            png_seconds = 0.0
+            storage_seconds = 0.0
             record_seconds = 0.0
             def record(f, mask, status, iou=None):
-                nonlocal png_seconds, record_seconds
+                nonlocal storage_seconds, record_seconds
                 record_started = perf_counter()
                 i = f-origin
                 index = i if 0<=i<len(seq) else "-"
@@ -312,11 +328,24 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                 if "provenance" in track:
                     entry = track["provenance"].get(i)
                     chunk_id,index,score = entry if entry else ("","-","")
-                png_started = perf_counter()
-                save_frame(dest,obj,f,mask)
-                png_seconds += perf_counter() - png_started
-                log.writerow([f,obj,index,status,boxes.get(f),iou,int(mask.sum()),chunk_id,score])
-                records[f].append((obj,index,boxes.get(f),status))
+                storage_start = perf_counter()
+                if save_png:
+                    save_frame(dest,obj,f,mask)
+                pixels = 0
+                rect, packed = None, None
+                if status not in ("outside", "no_seed", "not_visible", "extrapolation_rejected", "rejected"):
+                    x,y,r,b = mask_rect(mask)
+                    if r > x and b > y:
+                        rect = (x,y,r,b)
+                        roi = mask[y:b,x:r]
+                        pixels = np.count_nonzero(roi)
+                        if not save_png or not args.no_preview:
+                            packed = np.packbits(roi)
+                entries[f-first] = (rect, packed)
+                storage_seconds += perf_counter() - storage_start
+                log.writerow([f,obj,index,status,boxes.get(f),iou,pixels,chunk_id,score])
+                if not args.no_preview:
+                    records[f].append((obj,index,boxes.get(f),status,rect,packed))
                 done.add(f)
                 record_seconds += perf_counter() - record_started
 
@@ -339,7 +368,7 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                     if (end-seed_frame)*step <= 0:
                         continue
                     with closing(propagate(tracker,new_track,obj,seed_frame,mask,end,step,
-                                           frames,boxes,segment,args.iou)) as results:
+                                           frames,boxes,segment,args.iou,stats)) as results:
                         for f,pred,status,iou in check_extrapolation(
                                 results, seed_frame, mask, edge, boxes[edge], step,
                                 args.max_untrusted_frames):
@@ -350,8 +379,17 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
             for f in range(first,stop):
                 if f not in done:
                     record(f,empty,"no_seed" if f in boxes else "outside")
+            if not save_png:
+                storage_start = perf_counter()
+                save_masks(folder / "housing.npz", (h,w), first, entries)
+                write_time = perf_counter() - storage_start
+                storage_seconds += write_time
+                record_seconds += write_time
             total = perf_counter() - started
-            id_seconds[obj] = (total - record_seconds, png_seconds, total)
+            id_seconds[obj] = (total - record_seconds, storage_seconds, total)
+    if args.no_preview:
+        timings["preview"] = 0.0
+        return None
     started = perf_counter()
     codec = render_preview(video,dest,records,first,stop)
     timings["preview"] = perf_counter() - started
@@ -363,31 +401,37 @@ def print_timing_summary(summaries, elapsed):
         return 100 * part / whole if whole else 0.0
 
     lines = ["", "========== 运行耗时汇总 =========="]
-    run_png = 0.0
+    run_storage = 0.0
     for target, timings in summaries:
         lines.extend(["", f"样本 {target.name}", f"种子评分：{timings['seed']:.2f} 秒",
-                      "目标 ID     跟踪处理(s)   PNG写入(s)   记录开销(s)   ID总计(s)   PNG占ID"])
-        sample_png = 0.0
-        for obj, (tracking, png, total) in timings["ids"].items():
-            lines.append(f"{obj:>7}     {tracking:>10.2f}   {png:>10.2f}   "
-                         f"{max(0.0, total-tracking-png):>10.2f}   {total:>9.2f}   {percent(png,total):>5.1f}%")
-            sample_png += png
-        run_png += sample_png
+                      f"ID   跟踪(s)   {timings['format']}处理(s)   ID总计(s)   保存占比   传播帧数   重分割次数   重分割(s)"])
+        sample_storage = 0.0
+        for obj, (tracking, storage, total) in timings["ids"].items():
+            stats = timings["stats"][obj]
+            lines.append(f"{obj:>3} {tracking:>9.2f} {storage:>10.2f} {total:>10.2f} "
+                         f"{percent(storage,total):>8.1f}% {stats['frames']:>8} "
+                         f"{stats['corrections']:>10} {stats['correction_time']:>10.2f}")
+            sample_storage += storage
+        run_storage += sample_storage
         lines.extend([f"所有 ID 合计：{sum(t[2] for t in timings['ids'].values()):.2f} 秒",
-                      f"PNG 写入合计：{sample_png:.2f} 秒，占样本总耗时 {percent(sample_png,timings['total']):.1f}%",
+                      f"掩码处理与写入：{sample_storage:.2f} 秒，占样本总耗时 {percent(sample_storage,timings['total']):.1f}%",
                       f"预览生成：{timings['preview']:.2f} 秒",
                       f"样本总耗时：{timings['total']:.2f} 秒",
-                      f"预览文件：{target / 'preview.mp4'}"])
+                      f"输出目录：{target}"])
     lines.append(f"\n整次运行（含索引读取和模型加载）：{elapsed:.2f} 秒")
-    lines.append(f"整次 PNG 写入：{run_png:.2f} 秒，占整次运行 {percent(run_png,elapsed):.1f}%")
+    lines.append(f"整次掩码处理与写入：{run_storage:.2f} 秒，占整次运行 {percent(run_storage,elapsed):.1f}%")
     print("\n".join(lines), flush=True)
 
 
 def main():
     run_started = perf_counter()
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("index",type=Path)
+    p.add_argument("index", type=Path, nargs="?",
+                   default=os.environ.get("SAM3_INDEX", "chunks.json"),
+                   help="JSON index (default: SAM3_INDEX or chunks.json)")
     p.add_argument("output",type=Path,help="Parent of new per-sample output directories")
+    p.add_argument("--mask-format", choices=("npz", "png"), default="npz")
+    p.add_argument("--no-preview", action="store_true", help="Skip preview video encoding")
     p.add_argument("--sample-id")
     p.add_argument("--count",type=int,default=1,help="Number of eligible cam_1 samples")
     p.add_argument("--start",type=int,default=0,help="Zero-based output start (default 0)")
@@ -440,6 +484,7 @@ def main():
         p.error("No matching sample with usable boxes and a nonempty output window")
     if not a.checkpoint.is_file():
         p.error("Checkpoint file missing")
+    del samples
     from sam3.model_builder import build_sam3_video_predictor
     segment = make_segmenter(a.checkpoint)
     tracker = build_sam3_video_predictor(checkpoint_path=str(a.checkpoint),gpus_to_use=[0],
