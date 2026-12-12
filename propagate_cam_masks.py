@@ -445,8 +445,8 @@ def main():
     p.add_argument("--frames",type=int,help="Maximum preview and mask frames per sample")
     p.add_argument("--checkpoint",type=Path,default=Path("weights/sam3.pt"))
     p.add_argument("--iou",type=float,default=.35)
-    p.add_argument("--max-extrapolation-seconds", type=float, default=1.0,
-                   help="Maximum seconds to extrapolate past each end of the RF-DETR boxes (default: 1; 0 disables)")
+    p.add_argument("--max-extrapolation-seconds", type=float, default=3.0,
+                   help="Maximum seconds to extrapolate past each end of the RF-DETR boxes (default: 3; 0 disables)")
     p.add_argument("--max-untrusted-frames", type=int, default=5,
                    help="Stop a tail after this many consecutive empty or unstable masks (default: 5)")
     p.add_argument("--layout",choices=["auto","video","range"],default="auto")
