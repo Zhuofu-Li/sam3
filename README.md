@@ -69,6 +69,28 @@ ls -lh ./weights/sam3.pt
 
 ## 常见问题
 
+### 安装 GPU Decord 并对比解码结果
+
+`propagate_cam_masks.py` 默认使用 `--decoder decord-gpu`，串行、联合和多卡使用同一路径。第一次请在项目环境安装完成后运行 `bash setup_decord_gpu.sh`。[Decord 官方说明](https://github.com/dmlc/decord#installation)中的 PyPI 包只支持 CPU。脚本先用 8 帧 H.264 测试当前安装，成功则直接退出。否则从官方仓库在 `.runtime/decord-src` 编译并安装到项目虚拟环境，最后再测试一次。可用 `DECORD_GPU_WHEEL=/path/to/cuda-build.whl bash setup_decord_gpu.sh` 安装已有的兼容 GPU wheel。
+
+源代码编译需要服务器提供 CUDA Toolkit（含 nvcc）、支持 NVDEC 的驱动和 libnvcuvid、C++ 编译器、make、兼容的 FFmpeg 开发头文件和共享库（包括 avcodec、avformat、avfilter、avdevice、avutil、swresample）。容器须开放视频解码能力。支持通过 `CUDA_HOME`、`FFMPEG_DIR`、`NVCUVID_LIB` 指定工具包、FFmpeg 安装前缀和 libnvcuvid.so.1 路径。脚本无需 sudo。若服务器只装了 CUDA 运行库，可以先用 `--decoder opencv`。GPU 模式遇到错误会停止，不会静默回退。
+
+每个 GPU 进程使用本地设备 0。开始 SAM3 会话时仅为该线程的目标视频临时适配同步 VideoCapture 读取，保留 SAM3 原有缩放、归一化和 CPU 视频缓存。控制台可能仍显示上游固定的 OpenCV 进度条标题。Decord 返回的 GPU 帧会传回 CPU，按原始分辨率保存种子和纠偏所需的局部图像。开启预览时，输出区间会缓存整帧供 PyAV 写视频，1280×720 的 900 帧额外约 2.32 GiB，批处理推荐 `--no-preview`。每次推理只顺序读取一次输入，包含只输出部分帧的情形。单独运行的检测、检查和离线预览工具仍沿用原有读取方式。
+
+在相同 GPU 上依次跑两次，使用同一份索引和权重。默认为项目权重，也可以给两条命令同时指定 `--checkpoint`。
+
+```bash
+PY=.runtime/venv/bin/python
+OUT=output/decoder_$(date +%Y%m%d_%H%M%S)
+for D in opencv decord-gpu; do
+  "$PY" propagate_cam_masks.py "$OUT/$D" --decoder "$D" --gpus 0 --no-preview \
+    --sample-id DI20251209080257D2919915792 || break
+done
+"$PY" compare_decoders.py "$OUT/opencv" "$OUT/decord-gpu"
+```
+
+比较整次运行时间，包含视频加载。单独的跟踪耗时不含初次会话加载。比较工具按 ID 和原始帧号统计像素 IoU，排除两边都为空的帧。它衡量两组输出的一致性，真实精度需结合标注或人工检查。
+
 ### 用清晰框播种并检查传播漂移
 
 `propagate_cam_masks.py` 同时支持 1.1 的 samples 和 1.2 的 chunks。新版按 sample_id、camera、instance_id 合并片段，原帧号为半开区间 range 的起点加 chunk 内下标。重叠帧优先选有效框，再选较高 scores，同分优先较小 chunk_index。输入框按原图像素 XYXY 读取。以下命令从原视频第 0 帧开始处理最多 250 帧：
