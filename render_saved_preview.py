@@ -42,6 +42,8 @@ def read_records(sample):
     records = defaultdict(list)
     archives = {}
     chunk_files = {path.stem: path for path in sample.glob("*.npz")}
+    timing = sample / "timing.json"
+    metadata = json.loads(timing.read_text(encoding="utf8")) if timing.exists() else {}
     with (sample / "frames.csv").open(newline="", encoding="utf-8-sig") as file:
         rows = csv.DictReader(file)
         required = {"frame", "id", "boxes_index", "status", "detector_xyxy"}
@@ -62,6 +64,11 @@ def read_records(sample):
                     archives[chunk] = MaskArchive(chunk_files[chunk])
                 archive = archives[chunk]
             else:
+                chunk = row.get("chunk_id")
+                if chunk and "output_first" in metadata:
+                    if Path(chunk).name != chunk or chunk in (".", ".."):
+                        raise ValueError(f"Invalid chunk ID: {chunk}")
+                    folder = sample / chunk
                 path = folder / "housing.npz"
                 if obj not in archives:
                     archives[obj] = MaskArchive(path) if path.is_file() else None
@@ -73,6 +80,10 @@ def read_records(sample):
     if not records:
         raise ValueError("frames.csv has no saved frames")
     first, stop = min(records), max(records) + 1
+    if "output_first" in metadata:
+        first, stop = metadata["output_first"], metadata["output_stop"]
+        for frame in range(first, stop):
+            records.setdefault(frame, [])
     if first < 0 or len(records) != stop - first:
         raise ValueError("frames.csv must cover a contiguous range of source frames")
     return records, first, stop

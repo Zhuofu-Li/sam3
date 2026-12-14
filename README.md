@@ -110,24 +110,24 @@ done
 
 ### 用清晰框播种并检查传播漂移
 
-`propagate_cam_masks.py` 同时支持 1.1 的 samples 和 1.2 的 chunks。新版按 sample_id、camera、instance_id 合并片段，原帧号为半开区间 range 的起点加 chunk 内下标。重叠帧优先选有效框，再选较高 scores，同分优先较小 chunk_index。输入框按原图像素 XYXY 读取。以下命令从原视频第 0 帧开始处理最多 250 帧：
+`propagate_cam_masks.py` 同时支持 1.1 的 samples 和 1.2 的 chunks。每个 chunk 单独使用自己的检测框和分数，原帧号为半开区间 range 的起点加 chunk 内下标。输入框按原图像素 XYXY 读取。以下命令从原视频第 0 帧开始处理最多 250 帧：
 
 ```bash
 .runtime/venv/bin/python propagate_cam_masks.py "$INDEX" output/demo/run01 \
   --checkpoint "$CKPT" --count 3 --frames 250
 ```
 
-同一实例相邻或重叠的 chunk 合并成连续区间，每个区间独立按框面积与局部清晰度选择种子。SAM3 从种子向两端传播到区间边界，跳过片段之间的空档。使用 `--start` 和 `--frames` 时，种子选择和跟踪也受输出窗口限制。旧版 samples 按每个实例首末有效框限定跟踪范围。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.40）就尝试重新分割。初始种子和重分割结果的外接框 IoU 也需达到该阈值。CSV 中的 chunk_id、boxes_index 和 detector_score 可追溯提示来源。
+每个 chunk 独立按框面积与局部清晰度排序，取首个通过 IoU 校验的候选帧作为种子。SAM3 从种子分别向前、向后传播到该 chunk 的首帧和末帧。切换片段时重置跟踪状态，复用已加载的视频。没有合格种子时该片段保存空掩码。使用 `--start` 和 `--frames` 时，种子选择和跟踪也受输出窗口限制。旧版 samples 按每个实例首末有效框限定跟踪范围。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.40）就尝试重新分割。初始种子和重分割结果的外接框 IoU 也需达到该阈值。CSV 中的 chunk_id、boxes_index 和 detector_score 可追溯提示来源。
 
 相对路径 `boxes_path` 从 `roots.frame_data` 解析，`video_path` 从 `roots.video` 解析。绝对路径直接使用。根目录缺省或为相对路径时，以索引文件所在目录为基准。NPZ 的 `boxes` 为原图像素 XYXY，形状为 `(num_frames, 4)`，可选的 `scores`、`valid` 为一维同长度数组。非有限坐标、空框和无效行按缺框处理。旧索引仍可内嵌 `boxes`、`scores`。
 
-默认每个 chunk 保存为 `<样本ID>/<chunk_id>.npz`。同一实例连续跟踪后按半开区间切分，重叠帧写入各自的文件。例如 `[186, 279)` 覆盖原视频第 186 至 278 帧，共 93 帧。指定输出窗口或视频较短时只保存交集，跳过没有交集的片段。旧版 `samples` 索引仍输出 `<样本ID>/<ID>/housing.npz`。每个样本另存 `frames.csv` 和无声双栏 `preview.mp4`。可用 `--mask-format png` 保存逐帧 PNG，或用 `--no-preview` 跳过预览。
+默认每个 chunk 保存为 `<样本ID>/<chunk_id>.npz`。重叠帧分别跟踪并写入各自的文件，`frames.csv` 中用 `chunk_id` 和 `frame` 定位对应记录。例如 `[186, 279)` 覆盖原视频第 186 至 278 帧，共 93 帧。指定输出窗口或视频较短时只保存交集，跳过没有交集的片段。旧版 `samples` 索引仍输出 `<样本ID>/<ID>/housing.npz`。每个样本另存 `frames.csv` 和无声双栏 `preview.mp4`。可用 `--mask-format png` 保存逐帧 PNG，或用 `--no-preview` 跳过预览。
 
-### 三卡对比 30 个完整视频
+### 旧版 samples 索引的三卡对比
 
-默认逐 ID 串行传播。`--joint-propagation` 让同一视频中同时活跃的 ID 共享传播流。两个方向分别从各自种子起步，在目标加入、退出和纠偏时重新打开传播流。纠偏只更新对应 ID，每个 ID 独立执行边界和连续异常检查。联合模式保留其他目标的跟踪状态，显存占用和掩码结果可能与串行不同。两种模式都将视频轮流分给各张卡，每卡只加载一次模型。
+仅旧版 `samples` 支持此对比。`chunks` 始终逐片段独立传播。旧版默认逐 ID 串行传播。`--joint-propagation` 让同一视频中同时活跃的 ID 共享传播流。两个方向分别从各自种子起步，在目标加入、退出和纠偏时重新打开传播流。纠偏只更新对应 ID，每个 ID 独立执行边界检查。联合模式保留其他目标的跟踪状态，显存占用和掩码结果可能与串行不同。两种模式都将视频轮流分给各张卡，每卡只加载一次模型。
 
-在项目根目录依次运行，等第一条完成再启动第二条。下面使用脚本默认索引和项目权重，可按需给两次运行传入相同的 `--checkpoint`。重复实验时换一组新目录。
+在项目根目录依次运行，等第一条完成再启动第二条。请先将 `SAM3_INDEX` 设为旧版 `samples` 索引路径，下面使用项目权重，可按需给两次运行传入相同的 `--checkpoint`。重复实验时换一组新目录。
 
 ```bash
 .runtime/venv/bin/python propagate_cam_masks.py output/bench30/serial --gpus 0 1 2 --count 30 --no-preview

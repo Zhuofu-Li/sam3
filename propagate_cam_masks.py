@@ -73,40 +73,25 @@ def index_samples(index, sample_id=None, *, index_dir=Path(".")):
     for name, chunks in grouped.items():
         head = chunks[0]
         count = head["video_frames"]
-        tracks = {}
+        tracks = []
         chunk_ids = set()
         for c in sorted(chunks, key=lambda c: (c["chunk_index"], c["chunk_id"])):
             if any(c[k] != head[k] for k in ("video_path","video_frames","width","height","fps")):
                 raise ValueError(f"Inconsistent video metadata for {name}")
             begin, end = c["range"]
             chunk_id = c["chunk_id"]
-            if not chunk_id or Path(chunk_id).name != chunk_id or chunk_id in chunk_ids:
+            if chunk_id in ("", ".", "..") or Path(chunk_id).name != chunk_id or chunk_id in chunk_ids:
                 raise ValueError(f"Invalid or duplicate chunk ID: {chunk_id!r}")
             chunk_ids.add(chunk_id)
             boxes, scores = chunk_detections(c, frame_root)
             if not (0 <= begin < end <= count and
                     end-begin == c["num_frames"] == len(boxes) == len(scores)):
                 raise ValueError(f"Invalid half-open range or array lengths: {c['chunk_id']}")
-            obj = c["instance_id"]
-            if obj not in tracks:
-                tracks[obj] = dict(id=obj, label="traffic light", boxes=[None]*count,
-                                   range=[0,count], provenance={}, chunks=[])
-            track = tracks[obj]
-            track["chunks"].append((chunk_id, begin, end))
-            for i, (box, score) in enumerate(zip(boxes, scores, strict=True)):
-                f = begin+i
-                prior = track["provenance"].get(f)
-                if prior is not None:
-                    prior_score = prior[2]
-                    old_rank = (track["boxes"][f] is not None, prior_score if prior_score is not None else -1)
-                    new_rank = (box is not None, score if score is not None else -1)
-                    if new_rank <= old_rank:
-                        continue
-                track["boxes"][f] = box
-                track["provenance"][f] = (c["chunk_id"], i, score)
+            tracks.append(dict(id=c["instance_id"], label=c["label"], chunk_id=chunk_id,
+                               range=[begin, end], boxes=boxes, scores=scores))
         cam = {k:head[k] for k in ("width","height","fps")}
         cam["video_path"] = str(video_root / head["video_path"])
-        cam.update(frames=count, annotations={"rfdetr":list(tracks.values())})
+        cam.update(frames=count, annotations={"rfdetr":tracks})
         yield {"sample_id":name,"cameras":{"cam_1":cam}}
 
 
@@ -164,22 +149,8 @@ def seed_candidates(frames, boxes_by_id, first, stop):
     return {obj: [f for _, f in sorted(values, reverse=True)] for obj, values in scores.items()}
 
 
-def tracking_ranges(track, origin, boxes, first, stop):
-    """Merge adjacent or overlapping chunks without bridging gaps between them."""
-    if not boxes:
-        return []
-    if "chunks" not in track:
-        return [(max(first, min(boxes)), min(stop, max(boxes) + 1))]
-    ranges = []
-    for begin, end in sorted((a + origin, b + origin) for _, a, b in track["chunks"]):
-        begin, end = max(first, begin), min(stop, end)
-        if begin >= end:
-            continue
-        if ranges and begin <= ranges[-1][1]:
-            ranges[-1] = (ranges[-1][0], max(end, ranges[-1][1]))
-        else:
-            ranges.append((begin, end))
-    return ranges
+def track_key(track):
+    return track.get("chunk_id", track["id"])
 
 
 def run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
@@ -206,7 +177,7 @@ def run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
         if not active:
             cursor = pending[-1]
             sid = new_track()
-        elif updates and not args.joint_propagation:
+        elif updates and not counters["joint"]:
             # Serial baseline: start from a clean state after each successful correction.
             sid = new_track()
         if pending and pending[-1] == cursor:
@@ -370,17 +341,20 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
         log = csv.writer(file)
         log.writerow(["frame","id","boxes_index","status","detector_xyxy","pre_correction_iou",
                       "housing_pixels","chunk_id","detector_score"])
-        boxes_by_id = {}
+        all_boxes = {}
+        origins = {}
         for track in tracks:
             origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
-            boxes_by_id[track["id"]] = {origin+i:pixel_box(raw,w,h) for i,raw in enumerate(track["boxes"])
-                                       if raw is not None and 0 <= origin+i < cam["frames"]}
+            key = track_key(track)
+            origins[key] = origin
+            all_boxes[key] = {origin+i: pixel_box(raw, w, h) for i, raw in enumerate(track["boxes"])
+                              if raw is not None and 0 <= origin+i < cam["frames"]}
         if args.decoder in ("decord-cpu", "decord-gpu"):
             # Reserve preview coverage for a longer tail, respecting explicit frame limits.
             limit = getattr(args, "frames", None)
             if stop == cam["frames"]:
                 stop = first + limit if limit else stop + FRAME_TOLERANCE
-            frames = DecordInput(video, cam, boxes_by_id, range(0) if args.no_preview else range(first, stop),
+            frames = DecordInput(video, cam, all_boxes, range(0) if args.no_preview else range(first, stop),
                                  decoder=args.decoder, threads=args.decode_threads)
             with frames.during_session_start():
                 start_session()
@@ -389,9 +363,9 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                 raise FrameCountMismatch(f"Output starts at {first}, video has only {frames.count} frames")
             if frames.count != cam["frames"]:
                 print(f"{video} 索引 {cam['frames']} 帧，实际 {frames.count} 帧，输出 [{first}, {stop})", flush=True)
-                for obj, boxes in boxes_by_id.items():
-                    boxes_by_id[obj] = {f: box for f, box in boxes.items() if f < frames.count}
-                if not any(boxes_by_id.values()):
+                for key, boxes in all_boxes.items():
+                    all_boxes[key] = {f: box for f, box in boxes.items() if f < frames.count}
+                if not any(all_boxes.values()):
                     raise FrameCountMismatch("All indexed boxes are outside the decoded video")
             timings.update(indexed_frames=cam["frames"], decoded_frames=frames.count)
             timings.update(decode_cache=frames.seconds, cache_bytes=frames.cache_bytes)
@@ -400,33 +374,36 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
         else:
             frames = resources.enter_context(closing(Frames(video,(w,h))))
             start_session()
-        timings["output_stop"] = stop
+        timings.update(output_first=first, output_stop=stop)
         records = {f: [] for f in range(first,stop)}
         started = perf_counter()
-        ranked = seed_candidates(frames, boxes_by_id, first, stop)
+        ranked = seed_candidates(frames, all_boxes, first, stop)
         timings["seed"] = perf_counter() - started
-        timings.update(streams=0, stream_frames=0, max_active=0, joint=args.joint_propagation)
+        # Only legacy full-video tracks may share tracker state. Chunks share decoded frames.
+        joint = args.joint_propagation and "chunk_id" not in tracks[0]
+        timings.update(streams=0, stream_frames=0, max_active=0, joint=joint)
         empty = np.zeros((h,w),bool)
-        origins = {t["id"]: frame_origin(t,cam["frames"],args.layout,args.frame_offset) for t in tracks}
-        indexed = {t["id"]: t for t in tracks}
-        groups = [list(indexed)] if args.joint_propagation else [[obj] for obj in indexed]
+        groups = [tracks] if joint else [[track] for track in tracks]
         for group in groups:
             started = perf_counter()
-            seed_groups, entries, done = {}, {}, {}
+            indexed = {track["id"]: track for track in group}
+            keys = {obj: track_key(track) for obj, track in indexed.items()}
+            boxes_by_id = {obj: all_boxes[key] for obj, key in keys.items()}
+            windows, seeds, entries, stats = {}, {}, {}, {}
             storage_seconds = record_seconds = 0.0
 
             def record(obj, f, mask, status, iou=None):
                 nonlocal storage_seconds, record_seconds
                 record_started = perf_counter()
                 track, boxes = indexed[obj], boxes_by_id[obj]
-                i = f-origins[obj]
+                key = keys[obj]
+                i = f - origins[key]
                 index = i if 0 <= i < len(track["boxes"]) else "-"
-                chunk_id, score = "", ""
-                if "provenance" in track:
-                    chunk_id,index,score = track["provenance"].get(i, ("","-",""))
+                chunk_id = track.get("chunk_id", "")
+                score = track["scores"][i] if chunk_id else ""
                 storage_start = perf_counter()
                 if save_png:
-                    save_frame(dest,obj,f,mask)
+                    save_frame(dest,key,f,mask)
                 pixels = 0
                 rect, packed = None, None
                 if status not in ("outside", "no_seed", "rejected"):
@@ -435,61 +412,62 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                         rect = (x,y,r,b)
                         roi = mask[y:b,x:r]
                         pixels = np.count_nonzero(roi)
-                        timings["stats"][obj]["nonempty"] += 1
+                        stats[obj]["nonempty"] += 1
                         if not save_png or not args.no_preview:
                             packed = np.packbits(roi)
-                entries[obj][f-first] = (rect, packed)
+                entries[obj][f-windows[obj][0]] = (rect, packed)
                 storage_seconds += perf_counter() - storage_start
                 log.writerow([f,obj,index,status,boxes.get(f),iou,pixels,chunk_id,score])
                 if not args.no_preview:
                     records[f].append((obj,index,boxes.get(f),status,rect,packed))
-                done[obj].add(f)
                 record_seconds += perf_counter() - record_started
 
-            for obj in group:
+            for obj, track in indexed.items():
+                key = keys[obj]
+                begin, end = first, stop
+                if "chunk_id" in track:
+                    begin = max(first, origins[key])
+                    end = min(stop, origins[key] + len(track["boxes"]))
+                    if begin >= end:
+                        continue
+                windows[obj] = (begin, end)
                 if save_png:
-                    (dest / str(obj) / "housing").mkdir(parents=True)
-                entries[obj] = [(None, None)] * (stop-first)
-                done[obj] = set()
-                timings["stats"][obj] = dict(frames=0, corrections=0, correction_time=0.0, nonempty=0)
+                    (dest / str(key) / "housing").mkdir(parents=True)
+                entries[obj] = [None] * (end-begin)
+                stats[obj] = dict(frames=0, corrections=0, correction_time=0.0, nonempty=0)
+                timings["stats"][key] = stats[obj]
                 boxes = boxes_by_id[obj]
-                ranges = tracking_ranges(indexed[obj], origins[obj], boxes, first, stop)
-                for span, (begin, end) in enumerate(ranges):
-                    for f in ranked[obj]:
-                        if not begin <= f < end:
-                            continue
-                        mask = fresh_mask(frames.read(f), boxes[f], segment)
-                        if box_iou(mask_rect(mask), boxes[f]) >= args.iou:
-                            seed_groups.setdefault(span, {})[obj] = (f, mask, begin, end)
-                            record(obj, f, mask, "seed")
-                            break
+                for f in ranked[key]:
+                    mask = fresh_mask(frames.read(f), boxes[f], segment)
+                    if box_iou(mask_rect(mask), boxes[f]) >= args.iou:
+                        if "chunk_id" not in track:
+                            begin, end = max(first, min(boxes)), min(stop, max(boxes)+1)
+                        seeds[obj] = (f, mask, begin, end)
+                        record(obj, f, mask, "seed")
+                        break
 
-            for seeds in seed_groups.values():
-                for step in (-1, 1):
-                    run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
-                                  args, timings["stats"], record, timings)
-            for obj in group:
-                for f in range(first,stop):
-                    if f not in done[obj]:
+            for step in (-1, 1):
+                run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
+                              args, stats, record, timings)
+            for obj, (begin, end) in windows.items():
+                key = keys[obj]
+                for f in range(begin, end):
+                    if entries[obj][f-begin] is None:
                         record(obj,f,empty,"no_seed" if f in boxes_by_id[obj] else "outside")
                 if not save_png:
                     storage_start = perf_counter()
-                    if "chunks" in indexed[obj]:
-                        for chunk_id, begin, end in indexed[obj]["chunks"]:
-                            start = max(first, begin + origins[obj])
-                            finish = min(stop, end + origins[obj])
-                            if start < finish:
-                                save_masks(dest / f"{chunk_id}.npz", (h,w), start,
-                                           entries[obj][start-first:finish-first])
+                    if "chunk_id" in indexed[obj]:
+                        path = dest / f"{key}.npz"
                     else:
                         (dest / str(obj)).mkdir()
-                        save_masks(dest / str(obj) / "housing.npz", (h,w), first, entries[obj])
+                        path = dest / str(obj) / "housing.npz"
+                    save_masks(path, (h,w), begin, entries[obj])
                     write_time = perf_counter() - storage_start
                     storage_seconds += write_time
                     record_seconds += write_time
             total = perf_counter() - started
-            if not args.joint_propagation:
-                id_seconds[group[0]] = (total - record_seconds, storage_seconds, total)
+            if not joint and windows:
+                id_seconds[track_key(group[0])] = (total - record_seconds, storage_seconds, total)
             timings["storage"] = timings.get("storage", 0.0) + storage_seconds
             timings["tracking"] = timings.get("tracking", 0.0) + total - record_seconds
     if args.no_preview:
@@ -538,6 +516,8 @@ def finish_run(a, selected, started, config, baseline):
     config["videos"] = video_config(selected, rows, a.frames)
     tracking = sum(t["tracking"] for t in rows.values())
     mode = "joint" if a.joint_propagation else "serial"
+    if "chunk_id" in selected[0][2][0]:
+        mode = "chunk"
     stats = [info for t in rows.values() for info in t["stats"].values()]
     report = dict(mode=mode, config=config, elapsed=elapsed, tracking=tracking,
                   samples_per_hour=len(rows)*3600/elapsed, video_fps=frames/elapsed,
@@ -584,7 +564,7 @@ def video_config(selected, rows, limit):
         count = rows.get(name, {}).get("decoded_frames")
         if count is not None:
             stop = min(count, first + limit) if limit else count
-        videos.append([name, first, stop, [track["id"] for track in tracks]])
+        videos.append([name, first, stop, [track_key(track) for track in tracks]])
     return videos
 
 
@@ -598,9 +578,8 @@ def eligible_samples(a, samples, devices):
         if not cam:
             continue
         tracks = [t for t in cam["annotations"]["rfdetr"] if t["label"]=="traffic light"]
-        ids = [t["id"] for t in tracks]
-        if any(type(i) is not int for i in ids) or len(set(ids))!=len(ids):
-            raise ValueError(f"{name}: expected unique integer track IDs")
+        if any(type(t["id"]) is not int for t in tracks) or len({track_key(t) for t in tracks}) != len(tracks):
+            raise ValueError(f"{name}: expected integer instance IDs and unique track keys")
         valid = []
         for track in tracks:
             origin = frame_origin(track, cam["frames"], a.layout, a.frame_offset)
@@ -612,7 +591,7 @@ def eligible_samples(a, samples, devices):
         stop = min(cam["frames"], first+a.frames) if a.frames else cam["frames"]
         if first >= stop:
             continue
-        if devices and not a.sample_id and not any(first <= f < stop for f in valid):
+        if ("chunk_id" in tracks[0] or (devices and not a.sample_id)) and not any(first <= f < stop for f in valid):
             continue
         if Path(name).name!=name or name in ("",".",".."):
             raise ValueError("Invalid sample directory name")
@@ -709,7 +688,7 @@ def main():
     p.add_argument("--decoder", choices=("decord-cpu", "decord-gpu", "opencv"), default="decord-cpu",
                    help="Input decoder (default decord-cpu, SAM3 stays on GPU)")
     p.add_argument("--decode-threads", type=int, default=2, help="Decord CPU decode threads per worker")
-    p.add_argument("--joint-propagation", action="store_true", help="Track overlapping IDs in one propagation stream")
+    p.add_argument("--joint-propagation", action="store_true", help="Share propagation across IDs in legacy samples only")
     p.add_argument("--compare-with", type=Path, help="Serial benchmark.json for the same videos and settings")
     p.add_argument("--sample-id")
     p.add_argument("--count",type=int,help="Target number of successful cam_1 samples (default: one per GPU)")
@@ -758,6 +737,8 @@ def main():
         config["decode_threads"] = a.decode_threads
     baseline = None
     if a.compare_with:
+        if "chunk_id" in selected[0][2][0]:
+            p.error("Joint vs serial comparison applies only to legacy samples")
         baseline = json.loads(a.compare_with.read_text(encoding="utf8"))
         if baseline.get("skipped"):
             p.error("Comparison requires a baseline without skipped samples")

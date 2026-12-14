@@ -27,6 +27,8 @@ def select_camera(index, sample_id):
 
 def frame_origin(track, frames, layout, offset):
     """Map original array index i to zero-based video frame origin + i."""
+    if "chunk_id" in track:
+        return track["range"][0] + offset
     n = len(track["boxes"])
     if layout == "video" or (layout == "auto" and n == frames):
         return offset
