@@ -84,7 +84,7 @@ class DecordTest(unittest.TestCase):
             args = SimpleNamespace(output=Path(tmp), index=Path("index.json"), checkpoint="test", count=1, frames=None,
                                    decoder="decord-cpu", decode_threads=2, joint_propagation=False,
                                    mask_format="npz", no_preview=True, layout="auto", frame_offset=0,
-                                   max_extrapolation_seconds=3, iou=.4, max_untrusted_frames=5)
+                                   iou=.4)
             started = perf_counter()
             candidates = iter([selected.pop(), ("unused",)])
             app.run_batch(args, app.local_jobs(args, selected, candidates))
@@ -103,7 +103,7 @@ class DecordTest(unittest.TestCase):
     def test_shared(self):
         cam = dict(fps=4, width=64, height=24, frames=30)
         args = SimpleNamespace(mask_format="npz", layout="auto", frame_offset=0,
-                               max_extrapolation_seconds=3, iou=.4, max_untrusted_frames=5, decode_threads=2)
+                               iou=.4, decode_threads=2)
         original = cv2.VideoCapture
 
         def check_segment(image, box):
@@ -150,7 +150,7 @@ class DecordTest(unittest.TestCase):
 
     def test_adjusted_frame_window(self):
         args = SimpleNamespace(mask_format="npz", layout="auto", frame_offset=0, no_preview=False,
-                               max_extrapolation_seconds=3, iou=.4, max_untrusted_frames=5,
+                               iou=.4,
                                decode_threads=2, joint_propagation=True, decoder="decord-cpu")
         for indexed, limit, expected in [(28, None, 30), (32, None, 30),
                                          (29, 29, 29), (31, 25, 25)]:
@@ -173,7 +173,7 @@ class DecordTest(unittest.TestCase):
                 lines = (dest/"frames.csv").read_text().splitlines()
                 self.assertEqual(len(lines), expected+1)
                 if indexed == 28:
-                    self.assertTrue(any(line.startswith("29,2,-,extrapolated,") for line in lines))
+                    self.assertTrue(any(line.startswith("29,2,-,outside,") for line in lines))
 
     def test_mismatch_restores_reader(self):
         original = cv2.VideoCapture

@@ -84,7 +84,7 @@ TMPDIR="$PWD/.tmp" PIP_CACHE_DIR="$PWD/.cache/pip" .runtime/venv/bin/python -m p
 
 `--count 32` 表示目标为 32 条成功结果。多卡运行时，每张卡加载一次模型，空闲后领取下一条任务。指定 `--sample-id` 时只处理该样本。
 
-两个 Decord 模式允许视频总帧数与索引相差最多 2 帧（含 2 帧）。按 Decord 报告并完整读出的帧数确定视频长度，仍遵守 `--start` 和 `--frames`。默认假设差异在片尾，已有框沿用原帧号。视频较短时丢弃越界框，较长时新增帧按现有外推规则处理。中途丢帧可能使后续框错位。可在 `timing.json` 中核对 `indexed_frames` 和 `decoded_frames`。
+两个 Decord 模式允许视频总帧数与索引相差最多 2 帧（含 2 帧）。按 Decord 报告并完整读出的帧数确定视频长度，仍遵守 `--start` 和 `--frames`。默认假设差异在片尾，已有框沿用原帧号。视频较短时丢弃越界框，较长时超出 chunk 的帧不参与掩码传播。中途丢帧可能使后续框错位。可在 `timing.json` 中核对 `indexed_frames` 和 `decoded_frames`。
 
 相差超过 2 帧、解码提前结束、调整后输出区间为空或所有框均越界时，跳过该样本并按索引顺序补位。其他异常仍会中止对应工作进程。
 
@@ -117,13 +117,11 @@ done
   --checkpoint "$CKPT" --count 3 --frames 250
 ```
 
-每条实例优先在输出窗口内按框面积与局部清晰度选择种子。窗口内缺少合格种子时，从窗口外按距离寻找。传播覆盖指定窗口，默认从第 0 帧到视频结束，可用 `--start` 和 `--frames` 缩短。首末有效框之外的非空结果标为 `extrapolated`，空预测标为 `not_visible`；这两类帧均缺少检测框核验。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.40）就尝试重新分割。初始种子和重分割结果的外接框 IoU 也需达到该阈值。CSV 中的 chunk_id、boxes_index 和 detector_score 可追溯提示来源。
+同一实例相邻或重叠的 chunk 合并成连续区间，每个区间独立按框面积与局部清晰度选择种子。SAM3 从种子向两端传播到区间边界，跳过片段之间的空档。使用 `--start` 和 `--frames` 时，种子选择和跟踪也受输出窗口限制。旧版 samples 按每个实例首末有效框限定跟踪范围。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.40）就尝试重新分割。初始种子和重分割结果的外接框 IoU 也需达到该阈值。CSV 中的 chunk_id、boxes_index 和 detector_score 可追溯提示来源。
 
 相对路径 `boxes_path` 从 `roots.frame_data` 解析，`video_path` 从 `roots.video` 解析。绝对路径直接使用。根目录缺省或为相对路径时，以索引文件所在目录为基准。NPZ 的 `boxes` 为原图像素 XYXY，形状为 `(num_frames, 4)`，可选的 `scores`、`valid` 为一维同长度数组。非有限坐标、空框和无效行按缺框处理。旧索引仍可内嵌 `boxes`、`scores`。
 
 默认每个 chunk 保存为 `<样本ID>/<chunk_id>.npz`。同一实例连续跟踪后按半开区间切分，重叠帧写入各自的文件。例如 `[186, 279)` 覆盖原视频第 186 至 278 帧，共 93 帧。指定输出窗口或视频较短时只保存交集，跳过没有交集的片段。旧版 `samples` 索引仍输出 `<样本ID>/<ID>/housing.npz`。每个样本另存 `frames.csv` 和无声双栏 `preview.mp4`。可用 `--mask-format png` 保存逐帧 PNG，或用 `--no-preview` 跳过预览。
-
-默认从 RF-DETR 首末有效框向两侧各额外传播最多 3 秒（25 FPS 时每侧最多 75 帧），不超出视频或指定输出区间。在有效框范围外，某个方向连续 5 帧掩码为空或运动、面积异常时，该方向停止。可信帧会重置连续异常计数。可用 `--max-extrapolation-seconds` 手动设置每侧秒数，设为 `0` 可关闭额外传播。
 
 ### 三卡对比 30 个完整视频
 

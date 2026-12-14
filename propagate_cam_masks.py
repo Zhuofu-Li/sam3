@@ -5,7 +5,6 @@ import json
 import math
 import multiprocessing
 import os
-from collections import deque
 from contextlib import ExitStack, closing
 from itertools import islice
 from multiprocessing.connection import wait
@@ -165,22 +164,36 @@ def seed_candidates(frames, boxes_by_id, first, stop):
     return {obj: [f for _, f in sorted(values, reverse=True)] for obj, values in scores.items()}
 
 
+def tracking_ranges(track, origin, boxes, first, stop):
+    """Merge adjacent or overlapping chunks without bridging gaps between them."""
+    if not boxes:
+        return []
+    if "chunks" not in track:
+        return [(max(first, min(boxes)), min(stop, max(boxes) + 1))]
+    ranges = []
+    for begin, end in sorted((a + origin, b + origin) for _, a, b in track["chunks"]):
+        begin, end = max(first, begin), min(stop, end)
+        if begin >= end:
+            continue
+        if ranges and begin <= ranges[-1][1]:
+            ranges[-1] = (ranges[-1][0], max(end, ranges[-1][1]))
+        else:
+            ranges.append((begin, end))
+    return ranges
+
+
 def run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
-                  args, stats, first, stop, max_extra, record, counters):
+                  args, stats, record, counters):
     """Process a group in temporal order. Only change session state between streams."""
     import torch
 
-    starts, edges, ends, history, failures = {}, {}, {}, {}, {}
-    for obj, (f, seed) in seeds.items():
-        boxes = boxes_by_id[obj]
-        edge = min(boxes) if step < 0 else max(boxes)
-        end = max(first, edge-max_extra) if step < 0 else min(stop-1, edge+max_extra)
-        if (end-f)*step <= 0:
+    starts, ends = {}, {}
+    for obj, (f, seed, begin, stop) in seeds.items():
+        end = begin if step < 0 else stop - 1
+        if f == end:
             continue
         starts.setdefault(f, []).append(obj)
-        edges[obj], ends[obj] = edge, end
-        history[obj] = deque([(f, mask_rect(seed))], maxlen=2)
-        failures[obj] = 0
+        ends[obj] = end
     if not starts:
         return
 
@@ -253,26 +266,8 @@ def run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
                             else:
                                 mask, status = np.zeros_like(seed), "rejected"
 
-                    edge = edges[obj]
-                    if (f-edge)*step > 0:
-                        box = mask_rect(mask)
-                        if box[2] > box[0] and follows_recent_motion(f, box, history[obj]):
-                            history[obj].append((f, box))
-                            failures[obj] = 0
-                            status = "extrapolated"
-                        else:
-                            failures[obj] += 1
-                            status = "not_visible" if box[2] == box[0] else "extrapolation_rejected"
-                            mask = np.zeros_like(seed)
-                    elif abs(f-edge) <= 1:
-                        box = mask_rect(mask)
-                        if box[2] > box[0]:
-                            history[obj].append((f, box))
-                        elif f == edge:
-                            history[obj].append((f, boxes[edge]))
-                    if first <= f < stop:
-                        record(obj, f, mask, status, iou)
-                    if f == ends[obj] or failures[obj] >= args.max_untrusted_frames:
+                    record(obj, f, mask, status, iou)
+                    if f == ends[obj]:
                         leaving.add(obj)
                 if f == boundary or updates or leaving:
                     cursor = f
@@ -285,26 +280,6 @@ def run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
             for obj in sorted(leaving):
                 tracker.handle_request(dict(type="remove_object", session_id=sid,
                                             frame_index=cursor, obj_id=obj))
-
-
-def follows_recent_motion(frame, box, history):
-    """Reject abrupt jumps or size changes relative to the most recent accepted box."""
-    previous_frame, previous_box = history[-1]
-    width, height = previous_box[2] - previous_box[0], previous_box[3] - previous_box[1]
-    area = (box[2] - box[0]) * (box[3] - box[1])
-    if not 0.5 * width * height <= area <= 2 * width * height:
-        return False
-
-    center_x = (previous_box[0] + previous_box[2]) / 2
-    center_y = (previous_box[1] + previous_box[3]) / 2
-    gap = abs(frame - previous_frame)
-    if len(history) == 2:
-        earlier_frame, earlier_box = history[0]
-        scale = gap / abs(previous_frame - earlier_frame)
-        center_x += (center_x - (earlier_box[0] + earlier_box[2]) / 2) * scale
-        center_y += (center_y - (earlier_box[1] + earlier_box[3]) / 2) * scale
-    distance = math.hypot((box[0] + box[2]) / 2 - center_x, (box[1] + box[3]) / 2 - center_y)
-    return distance <= max(4, 0.5 * math.hypot(width, height)) * math.sqrt(gap)
 
 
 def save_frame(dest, obj, f, mask):
@@ -366,8 +341,7 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
     w,h = cam["width"],cam["height"]
     fps = float(cam["fps"])
     if not math.isfinite(fps) or fps <= 0:
-        raise ValueError("Indexed FPS must be positive to calculate extrapolation length")
-    max_extra = math.floor(args.max_extrapolation_seconds * fps)
+        raise ValueError("Indexed FPS must be positive")
     save_png = args.mask_format == "png"
     timings["format"] = args.mask_format.upper()
     timings["stats"] = {}
@@ -438,7 +412,7 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
         groups = [list(indexed)] if args.joint_propagation else [[obj] for obj in indexed]
         for group in groups:
             started = perf_counter()
-            seeds, entries, done = {}, {}, {}
+            seed_groups, entries, done = {}, {}, {}
             storage_seconds = record_seconds = 0.0
 
             def record(obj, f, mask, status, iou=None):
@@ -455,7 +429,7 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                     save_frame(dest,obj,f,mask)
                 pixels = 0
                 rect, packed = None, None
-                if status not in ("outside", "no_seed", "not_visible", "extrapolation_rejected", "rejected"):
+                if status not in ("outside", "no_seed", "rejected"):
                     x,y,r,b = mask_rect(mask)
                     if r > x and b > y:
                         rect = (x,y,r,b)
@@ -479,21 +453,21 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                 done[obj] = set()
                 timings["stats"][obj] = dict(frames=0, corrections=0, correction_time=0.0, nonempty=0)
                 boxes = boxes_by_id[obj]
-                if not boxes or min(boxes)-max_extra >= stop or max(boxes)+max_extra < first:
-                    continue
-                outside = (f for f in boxes if not first <= f < stop)
-                candidates = ranked[obj] + sorted(outside, key=lambda f: max(first-f, f-stop+1, 0))
-                for f in candidates:
-                    mask = fresh_mask(frames.read(f), boxes[f], segment)
-                    if box_iou(mask_rect(mask),boxes[f]) >= args.iou:
-                        seeds[obj] = (f, mask)
-                        if first <= f < stop:
-                            record(obj,f,mask,"seed")
-                        break
+                ranges = tracking_ranges(indexed[obj], origins[obj], boxes, first, stop)
+                for span, (begin, end) in enumerate(ranges):
+                    for f in ranked[obj]:
+                        if not begin <= f < end:
+                            continue
+                        mask = fresh_mask(frames.read(f), boxes[f], segment)
+                        if box_iou(mask_rect(mask), boxes[f]) >= args.iou:
+                            seed_groups.setdefault(span, {})[obj] = (f, mask, begin, end)
+                            record(obj, f, mask, "seed")
+                            break
 
-            for step in (-1, 1):
-                run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
-                              args, timings["stats"], first, stop, max_extra, record, timings)
+            for seeds in seed_groups.values():
+                for step in (-1, 1):
+                    run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
+                                  args, timings["stats"], record, timings)
             for obj in group:
                 for f in range(first,stop):
                     if f not in done[obj]:
@@ -745,10 +719,6 @@ def main():
     p.add_argument("--checkpoint",type=Path,default=Path("weights/sam3.pt"))
     p.add_argument("--iou", type=float, default=0.40,
                    help="Minimum box IoU for seeds, propagation and corrections (default: 0.40)")
-    p.add_argument("--max-extrapolation-seconds", type=float, default=3.0,
-                   help="Time limit per side beyond RF-DETR boxes (default: 3 seconds, 0 disables extrapolation)")
-    p.add_argument("--max-untrusted-frames", type=int, default=5,
-                   help="Stop a tail after this many consecutive empty or unstable masks (default: 5)")
     p.add_argument("--layout",choices=["auto","video","range"],default="auto")
     p.add_argument("--frame-offset",type=int,default=0)
     a = p.parse_args()
@@ -770,9 +740,6 @@ def main():
         a.count = 1 if a.sample_id else len(devices) or 1
     if not 0<a.iou<=1 or a.count<1 or (a.frames is not None and a.frames<1) or (a.start is not None and a.start<0):
         p.error("Invalid IoU threshold, sample count or frame window")
-    limit = a.max_extrapolation_seconds
-    if not math.isfinite(limit) or limit < 0 or a.max_untrusted_frames < 1:
-        p.error("Extrapolation seconds must be finite and nonnegative; untrusted frames must be positive")
     with a.index.open(encoding="utf-8-sig") as file:
         samples = index_samples(json.load(file), a.sample_id, index_dir=a.index.parent)
     candidates = eligible_samples(a, samples, devices)
@@ -785,7 +752,7 @@ def main():
         p.error("Checkpoint file missing")
     config = dict(index=str(a.index.resolve()), checkpoint=str(a.checkpoint.resolve()),
                   devices=devices, iou=a.iou, layout=a.layout, offset=a.frame_offset,
-                  extra=limit, untrusted=a.max_untrusted_frames, preview=not a.no_preview,
+                  preview=not a.no_preview,
                   mask_format=a.mask_format, decoder=a.decoder)
     if a.decoder == "decord-cpu":
         config["decode_threads"] = a.decode_threads
