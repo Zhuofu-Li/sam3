@@ -84,6 +84,21 @@ ls -lh ./weights/sam3.pt
 
 默认从 RF-DETR 首末有效框向两侧各额外传播最多 3 秒（25 FPS 时每侧最多 75 帧），不超出视频或指定输出区间。在有效框范围外，某个方向连续 5 帧掩码为空或运动、面积异常时，该方向停止。可信帧会重置连续异常计数。可用 `--max-extrapolation-seconds` 手动设置每侧秒数，设为 `0` 可关闭额外传播。
 
+### 三卡对比 30 个完整视频
+
+默认逐 ID 串行传播。`--joint-propagation` 让同一视频中同时活跃的 ID 共享传播流。两个方向分别从各自种子起步，在目标加入、退出和纠偏时重新打开传播流。纠偏只更新对应 ID，每个 ID 独立执行边界和连续异常检查。联合模式保留其他目标的跟踪状态，显存占用和掩码结果可能与串行不同。两种模式都将视频轮流分给各张卡，每卡只加载一次模型。
+
+在项目根目录依次运行，等第一条完成再启动第二条。下面使用脚本默认索引和项目权重，可按需给两次运行传入相同的 `--checkpoint`。重复实验时换一组新目录。
+
+```bash
+.runtime/venv/bin/python propagate_cam_masks.py output/bench30/serial --gpus 0 1 2 --count 30 --no-preview
+.runtime/venv/bin/python propagate_cam_masks.py output/bench30/joint --gpus 0 1 2 --count 30 --no-preview --joint-propagation --compare-with output/bench30/serial/benchmark.json
+```
+
+两次都保存 NPZ、CSV 和每个样本的 `timing.json`。`--no-preview` 跳过视频编码。终端和输出根目录的 `benchmark.json` 会报告整批实际耗时、吞吐、累计跟踪时间、非空目标帧及纠偏次数。联合模式按视频统计共享跟踪耗时，逐 ID 报告帧数和纠偏耗时。比较时会核对样本顺序、ID、帧范围、GPU 分配、路径及主要参数。加速比等于串行整批实际秒数除以联合整批实际秒数，大于 1 表示联合更快。多卡累计跟踪耗时有重叠。非空帧数相同也不保证掩码相同。
+
+可运行 `python -m unittest test_joint_propagation`，使用模拟跟踪器验证调度和输出。
+
 NPZ 按原视频帧号保存紧凑的二值区域，空帧恢复为全黑。读取一次后可反复按原视频零基帧号访问：
 
 ```python
