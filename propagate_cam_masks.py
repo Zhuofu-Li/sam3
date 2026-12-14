@@ -444,7 +444,8 @@ def main():
     p.add_argument("--start",type=int,default=0,help="Zero-based output start (default 0)")
     p.add_argument("--frames",type=int,help="Maximum preview and mask frames per sample")
     p.add_argument("--checkpoint",type=Path,default=Path("weights/sam3.pt"))
-    p.add_argument("--iou",type=float,default=.35)
+    p.add_argument("--iou", type=float, default=0.40,
+                   help="Minimum box IoU for seeds, propagation and corrections (default: 0.40)")
     p.add_argument("--max-extrapolation-seconds", type=float, default=3.0,
                    help="Time limit per side beyond RF-DETR boxes (default: 3 seconds, 0 disables extrapolation)")
     p.add_argument("--max-untrusted-frames", type=int, default=5,
