@@ -76,7 +76,7 @@ def sample_tracks():
 class JointTest(unittest.TestCase):
     @patch.object(app, "Frames", FakeFrames)
     def test_both_directions(self):
-        args = SimpleNamespace(mask_format="npz", no_preview=True, layout="auto",
+        args = SimpleNamespace(mask_format="npz", no_preview=True, layout="auto", decoder="opencv",
                                frame_offset=0, max_extrapolation_seconds=3, iou=.4,
                                max_untrusted_frames=5)
         with tempfile.TemporaryDirectory() as tmp:
