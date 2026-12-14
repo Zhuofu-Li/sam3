@@ -16,7 +16,8 @@ from test_joint_propagation import FakeFrames, Tracker, sample_tracks, segment
 
 
 class Reader:
-    def __init__(self):
+    def __init__(self, device_type=2):
+        self.device_type = device_type
         self.i = 0
 
     def __len__(self):
@@ -26,7 +27,7 @@ class Reader:
         f = self.i
         self.i += 1
         rgb = np.full((24, 64, 3), (f, 60, 130), np.uint8)
-        return SimpleNamespace(ctx=SimpleNamespace(device_type=2), asnumpy=lambda: rgb)
+        return SimpleNamespace(ctx=SimpleNamespace(device_type=self.device_type), asnumpy=lambda: rgb)
 
 
 class LoadingTracker(Tracker):
@@ -46,7 +47,7 @@ class DecordTest(unittest.TestCase):
     def test_shared(self):
         cam = dict(fps=4, width=64, height=24, frames=30)
         args = SimpleNamespace(mask_format="npz", layout="auto", frame_offset=0,
-                               max_extrapolation_seconds=3, iou=.4, max_untrusted_frames=5)
+                               max_extrapolation_seconds=3, iou=.4, max_untrusted_frames=5, decode_threads=2)
         original = cv2.VideoCapture
 
         def check_segment(image, box):
@@ -63,7 +64,7 @@ class DecordTest(unittest.TestCase):
             self.assertEqual(tuple(get(8)[0,0]), (130,60,8))
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(app, "Frames", FakeFrames):
-            for mode in ("opencv", "decord-gpu"):
+            for mode in ("opencv", "decord-cpu", "decord-gpu"):
                 args.decoder = mode
                 for joint in (False, True):
                     args.joint_propagation = joint
@@ -73,17 +74,18 @@ class DecordTest(unittest.TestCase):
                         args.no_preview = no_preview
                         path = Path(tmp)/f"{mode}-{joint}-{no_preview}"
                         path.mkdir()
-                        reader = Reader()
-                        with patch("decord_input.open_gpu_reader", return_value=reader) as opened, \
+                        reader = Reader(1 if mode == "decord-cpu" else 2)
+                        opener = "open_cpu_reader" if mode == "decord-cpu" else "open_gpu_reader"
+                        with patch("decord_input." + opener, return_value=reader) as opened, \
                                 patch.object(app, "render_preview", side_effect=preview) as draw:
-                            gpu = mode == "decord-gpu"
+                            shared = mode != "opencv"
                             app.run_sample("clip.mp4", path, cam, sample_tracks(), 0, 30, args,
-                                           check_segment if gpu else segment, LoadingTracker() if gpu else Tracker())
-                            self.assertEqual(opened.call_count, int(gpu))
-                            self.assertEqual(reader.i, 30 if gpu else 0)
+                                           check_segment if shared else segment, LoadingTracker() if shared else Tracker())
+                            self.assertEqual(opened.call_count, int(shared))
+                            self.assertEqual(reader.i, 30 if shared else 0)
                             self.assertEqual(draw.call_count, int(not no_preview))
                             self.assertIs(cv2.VideoCapture, original)
-                        if gpu:
+                        if shared:
                             for obj in range(1,5):
                                 ref = MaskArchive(Path(tmp)/f"opencv-{joint}-True"/str(obj)/"housing.npz")
                                 actual = MaskArchive(path/str(obj)/"housing.npz")
@@ -93,7 +95,7 @@ class DecordTest(unittest.TestCase):
     def test_mismatch_restores_reader(self):
         original = cv2.VideoCapture
         source = DecordInput("bad.mp4", dict(width=64, height=24, frames=31), {}, range(0))
-        with patch("decord_input.open_gpu_reader", return_value=Reader()):
+        with patch("decord_input.open_cpu_reader", return_value=Reader(1)):
             with self.assertRaises(ValueError), source.during_session_start():
                 cv2.VideoCapture("bad.mp4")
         self.assertIs(cv2.VideoCapture, original)
