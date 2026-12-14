@@ -358,9 +358,10 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
             origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
             boxes_by_id[track["id"]] = {origin+i:pixel_box(raw,w,h) for i,raw in enumerate(track["boxes"])
                                        if raw is not None and 0 <= origin+i < cam["frames"]}
-        if args.decoder == "decord-gpu":
+        if args.decoder in ("decord-cpu", "decord-gpu"):
             from decord_input import DecordInput
-            frames = DecordInput(video, cam, boxes_by_id, range(0) if args.no_preview else range(first, stop))
+            frames = DecordInput(video, cam, boxes_by_id, range(0) if args.no_preview else range(first, stop),
+                                 decoder=args.decoder, threads=args.decode_threads)
             with frames.during_session_start():
                 start_session()
             timings.update(decode_cache=frames.seconds, cache_bytes=frames.cache_bytes)
@@ -466,7 +467,7 @@ def print_timing_summary(summaries, elapsed):
     for target, t in summaries:
         lines.append(f"{target.name}  {t['decoder']}  SAM3 会话加载 {t['session_load']:.2f}s")
         if "decode_cache" in t:
-            lines.append(f"  其中解码、回传和缓存 {t['decode_cache']:.2f}s  原图缓存 {t['cache_bytes']/2**20:.1f} MiB")
+            lines.append(f"  其中视频读取及缓存 {t['decode_cache']:.2f}s  原图缓存 {t['cache_bytes']/2**20:.1f} MiB")
         lines.append(f"样本 {target.name}  种子评分 {t['seed']:.2f}s  跟踪 {t['tracking']:.2f}s  "
                      f"{t['format']}处理 {t['storage']:.2f}s  预览 {t['preview']:.2f}s  总计 {t['total']:.2f}s")
         lines.append("ID   传播帧数  非空帧数  重分割次数  重分割(s)" +
@@ -531,8 +532,9 @@ def main():
     p.add_argument("output",type=Path,help="Parent of new per-sample output directories")
     p.add_argument("--mask-format", choices=("npz", "png"), default="npz")
     p.add_argument("--no-preview", action="store_true", help="Skip preview video encoding")
-    p.add_argument("--decoder", choices=("decord-gpu", "opencv"), default="decord-gpu",
-                   help="Input decoder (default decord-gpu requires a CUDA build of Decord)")
+    p.add_argument("--decoder", choices=("decord-cpu", "decord-gpu", "opencv"), default="decord-cpu",
+                   help="Input decoder (default decord-cpu, SAM3 stays on GPU)")
+    p.add_argument("--decode-threads", type=int, default=2, help="Decord CPU decode threads per worker")
     p.add_argument("--joint-propagation", action="store_true", help="Track overlapping IDs in one propagation stream")
     p.add_argument("--compare-with", type=Path, help="Serial benchmark.json for the same videos and settings")
     p.add_argument("--sample-id")
@@ -550,6 +552,8 @@ def main():
     p.add_argument("--layout",choices=["auto","video","range"],default="auto")
     p.add_argument("--frame-offset",type=int,default=0)
     a = p.parse_args()
+    if a.decode_threads < 1:
+        p.error("--decode-threads must be positive")
     devices = []
     if a.gpus:
         if min(a.gpus)<0 or len(set(a.gpus)) != len(a.gpus):
@@ -614,6 +618,8 @@ def main():
                   mask_format=a.mask_format, decoder=a.decoder,
                   videos=[[name,first,stop,[t["id"] for t in tracks]]
                           for name,cam,tracks,first,stop in selected])
+    if a.decoder == "decord-cpu":
+        config["decode_threads"] = a.decode_threads
     baseline = None
     if a.compare_with:
         baseline = json.loads(a.compare_with.read_text(encoding="utf8"))
@@ -654,12 +660,15 @@ def run_batch(a, selected, device=None):
     run_started = perf_counter()
     if device is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = device
-    if a.decoder == "decord-gpu":
+    if a.decoder in ("decord-cpu", "decord-gpu"):
         try:
             import decord
         except (ImportError, OSError) as exc:
+            if a.decoder == "decord-cpu":
+                raise RuntimeError("Install Decord with .runtime/venv/bin/python -m pip install decord==0.6.0") from exc
             raise RuntimeError("Run bash setup_decord_gpu.sh or select --decoder opencv") from exc
-        print(f"Decord {decord.__version__} GPU 0 (worker {device})", flush=True)
+        backend = f"CPU ({a.decode_threads} threads)" if a.decoder == "decord-cpu" else "GPU 0"
+        print(f"Decord {decord.__version__} {backend} / SAM3 GPU (worker {device})", flush=True)
     from sam3.model_builder import build_sam3_video_predictor
     segment = make_segmenter(a.checkpoint)
     tracker = build_sam3_video_predictor(checkpoint_path=str(a.checkpoint),gpus_to_use=[0],
