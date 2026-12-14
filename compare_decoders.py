@@ -1,4 +1,4 @@
-"""Compare saved OpenCV and GPU Decord runs. Agreement is not ground-truth accuracy."""
+"""Compare saved OpenCV and Decord runs. Agreement is not ground-truth accuracy."""
 import argparse
 import json
 from pathlib import Path
@@ -10,9 +10,10 @@ from mask_archive import MaskArchive
 
 def compare(before, after):
     a, b = [json.loads((d/"benchmark.json").read_text(encoding="utf8")) for d in (before, after)]
-    for run, decoder in ((a, "opencv"), (b, "decord-gpu")):
-        if run["config"].pop("decoder", "opencv") != decoder:
-            raise ValueError(f"Expected {decoder} report")
+    decoder = b["config"].pop("decoder", None)
+    if a["config"].pop("decoder", "opencv") != "opencv" or decoder not in ("decord-cpu","decord-gpu"):
+        raise ValueError("Expected OpenCV followed by Decord")
+    b["config"].pop("decode_threads", None)
     if a["mode"] != b["mode"] or a["config"] != b["config"] or a["config"]["mask_format"] != "npz":
         raise ValueError("Use matching sample IDs, parameters, GPUs and NPZ output")
     scores = []
@@ -39,7 +40,7 @@ def compare(before, after):
                     changed += 1
                     if worst is None or score < worst[0]:
                         worst = (score, name, obj, first+i)
-    print(f"OpenCV {a['elapsed']:.2f}s / Decord GPU {b['elapsed']:.2f}s = {a['elapsed']/b['elapsed']:.3f}x")
+    print(f"OpenCV {a['elapsed']:.2f}s / {decoder} {b['elapsed']:.2f}s = {a['elapsed']/b['elapsed']:.3f}x")
     if not scores:
         print("两组均无非空掩码，无法比较。")
         return
