@@ -220,6 +220,40 @@ def check_extrapolation(results, seed_frame, seed, edge, edge_box, step, max_unt
                 return
 
 
+def refine_small_mask(frames, segment, f, mask, rect, detector, history, args):
+    """Refine only the output. Never feed a speculative mask back to the tracker."""
+    x, y, r, b = rect
+    short = min(r-x, b-y)
+    if not 0 < short < args.roi_short_side or f % args.roi_interval:
+        return mask, ""
+    if detector is not None:
+        prompt = detector
+    else:
+        # Give the image model room to recover missing boundary pixels.
+        h, w = mask.shape
+        pad = max(1, round(short * .15))
+        prompt = max(0,x-pad), max(0,y-pad), min(w,r+pad), min(h,b+pad)
+    candidate = fresh_mask(frames.read(f), prompt, segment)
+    new = mask_rect(candidate)
+    if new == (0, 0, 0, 0):
+        return mask, "empty"
+    if detector is not None and box_iou(new, detector) < args.iou:
+        return mask, "box"
+    if history and not follows_recent_motion(f, new, history):
+        return mask, "motion"
+    # Compare actual foreground pixels, including disconnected regions.
+    a, c, u, v = new
+    region = np.s_[min(c,y):max(v,b), min(a,x):max(u,r)]
+    old, refined = mask[region], candidate[region]
+    n, m = np.count_nonzero(old), np.count_nonzero(refined)
+    overlap = np.count_nonzero(old & refined)
+    if not .5*n <= m <= 2*n or overlap < .4*(n+m-overlap):
+        return mask, "overlap"
+    if n == m == overlap:
+        return mask, "unchanged"
+    return candidate, "accepted"
+
+
 def save_frame(dest, obj, f, mask):
     path = dest / str(obj) / "housing" / f"{f:06d}.png"
     if not cv2.imwrite(str(path), mask.astype(np.uint8) * 255):
@@ -300,7 +334,9 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
 
         log = csv.writer(file)
         log.writerow(["frame","id","boxes_index","status","detector_xyxy","pre_correction_iou",
-                      "housing_pixels","chunk_id","detector_score"])
+                      "housing_pixels","chunk_id","detector_score"] + (["roi_result"] if args.roi_refine else []))
+        if args.roi_refine:
+            timings.update(roi_attempts=0, roi_accepted=0, roi_seconds=0.0)
         boxes_by_id = {}
         for track in tracks:
             origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
@@ -326,7 +362,7 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
             done = set()
             storage_seconds = 0.0
             record_seconds = 0.0
-            def record(f, mask, status, iou=None):
+            def record(f, mask, status, iou=None, roi_result=""):
                 nonlocal storage_seconds, record_seconds
                 record_started = perf_counter()
                 i = f-origin
@@ -350,9 +386,11 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                             packed = np.packbits(roi)
                 entries[f-first] = (rect, packed)
                 storage_seconds += perf_counter() - storage_start
-                log.writerow([f,obj,index,status,boxes.get(f),iou,pixels,chunk_id,score])
+                log.writerow([f,obj,index,status,boxes.get(f),iou,pixels,chunk_id,score]
+                             + ([roi_result] if args.roi_refine else []))
                 if not args.no_preview:
-                    records[f].append((obj,index,boxes.get(f),status,rect,packed))
+                    label = status + (" +ROI" if roi_result == "accepted" else "")
+                    records[f].append((obj,index,boxes.get(f),label,rect,packed))
                 done.add(f)
                 record_seconds += perf_counter() - record_started
 
@@ -374,13 +412,27 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                 for step,end,edge in ((-1,left,bounds[0]), (1,right,bounds[1])):
                     if (end-seed_frame)*step <= 0:
                         continue
+                    if args.roi_refine:
+                        history = deque([(seed_frame, mask_rect(mask))], maxlen=2)
                     with closing(propagate(tracker,new_track,obj,seed_frame,mask,end,step,
                                            frames,boxes,segment,args.iou,stats)) as results:
                         for f,pred,status,iou in check_extrapolation(
                                 results, seed_frame, mask, edge, boxes[edge], step,
                                 args.max_untrusted_frames):
+                            roi_result = ""
+                            if args.roi_refine and status in ("propagated", "extrapolated", "reseed"):
+                                roi_start = perf_counter()
+                                original = mask_rect(pred)
+                                if first <= f < stop and status != "reseed" and original[2] > original[0]:
+                                    pred, roi_result = refine_small_mask(
+                                        frames, segment, f, pred, original, boxes.get(f), history, args)
+                                    timings["roi_attempts"] += int(bool(roi_result))
+                                    timings["roi_accepted"] += int(roi_result == "accepted")
+                                if original[2] > original[0]:
+                                    history.append((f, original))
+                                timings["roi_seconds"] += perf_counter() - roi_start
                             if first <= f < stop:
-                                record(f,pred,status,iou)
+                                record(f,pred,status,iou,roi_result)
                 break
             empty = np.zeros((h,w),bool)
             for f in range(first,stop):
@@ -420,6 +472,9 @@ def print_timing_summary(summaries, elapsed):
                          f"{stats['corrections']:>10} {stats['correction_time']:>10.2f}")
             sample_storage += storage
         run_storage += sample_storage
+        if "roi_attempts" in timings:
+            lines.append(f"ROI 精分割：尝试 {timings['roi_attempts']} 次，替换 {timings['roi_accepted']} 次，"
+                         f"耗时 {timings['roi_seconds']:.2f} 秒（已计入跟踪）")
         lines.extend([f"所有 ID 合计：{sum(t[2] for t in timings['ids'].values()):.2f} 秒",
                       f"掩码处理与写入：{sample_storage:.2f} 秒，占样本总耗时 {percent(sample_storage,timings['total']):.1f}%",
                       f"预览生成：{timings['preview']:.2f} 秒",
@@ -446,6 +501,9 @@ def main():
     p.add_argument("--frames",type=int,help="Maximum preview and mask frames per sample")
     p.add_argument("--checkpoint",type=Path,default=Path("weights/sam3.pt"))
     p.add_argument("--iou",type=float,default=.35)
+    p.add_argument("--roi-refine", action="store_true", help="Refine small propagated masks on local image crops")
+    p.add_argument("--roi-short-side", type=int, default=24, help="Refine mask boxes shorter than this many pixels")
+    p.add_argument("--roi-interval", type=int, default=1, help="Refine every Nth source frame (default 1)")
     p.add_argument("--max-extrapolation-seconds", type=float,
                    help="Optional time limit per side beyond RF-DETR boxes (default: unlimited, 0 disables extrapolation)")
     p.add_argument("--max-untrusted-frames", type=int, default=5,
@@ -453,6 +511,8 @@ def main():
     p.add_argument("--layout",choices=["auto","video","range"],default="auto")
     p.add_argument("--frame-offset",type=int,default=0)
     a = p.parse_args()
+    if a.roi_short_side < 1 or a.roi_interval < 1:
+        p.error("ROI short side and interval must be positive")
     devices = []
     if a.gpus:
         if min(a.gpus)<0 or len(set(a.gpus)) != len(a.gpus):
