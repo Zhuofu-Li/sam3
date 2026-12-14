@@ -73,7 +73,9 @@ ls -lh ./weights/sam3.pt
 
 `propagate_cam_masks.py` 默认使用 `--decoder decord-gpu`，串行、联合和多卡使用同一路径。第一次请在项目环境安装完成后运行 `bash setup_decord_gpu.sh`。[Decord 官方说明](https://github.com/dmlc/decord#installation)中的 PyPI 包只支持 CPU。脚本先用 8 帧 H.264 测试当前安装，成功则直接退出。否则从官方仓库在 `.runtime/decord-src` 编译并安装到项目虚拟环境，最后再测试一次。可用 `DECORD_GPU_WHEEL=/path/to/cuda-build.whl bash setup_decord_gpu.sh` 安装已有的兼容 GPU wheel。
 
-源代码编译需要服务器提供 CUDA Toolkit（含 nvcc）、支持 NVDEC 的驱动和 libnvcuvid、C++ 编译器、make、兼容的 FFmpeg 开发头文件和共享库（包括 avcodec、avformat、avfilter、avdevice、avutil、swresample）。容器须开放视频解码能力。支持通过 `CUDA_HOME`、`FFMPEG_DIR`、`NVCUVID_LIB` 指定工具包、FFmpeg 安装前缀和 libnvcuvid.so.1 路径。脚本无需 sudo。若服务器只装了 CUDA 运行库，可以先用 `--decoder opencv`。GPU 模式遇到错误会停止，不会静默回退。
+源代码编译需要服务器提供 CUDA Toolkit（含 nvcc）、支持 NVDEC 的驱动和 libnvcuvid、C++ 编译器及 make。容器须开放视频解码能力。可通过 `CUDA_HOME`、`NVCUVID_LIB` 指定工具包和 libnvcuvid.so.1 的位置。
+
+若遇到 `Unable to find FFMPEG automatically`，更新仓库后重新运行 `bash setup_decord_gpu.sh` 即可重试。脚本会复用项目内已构建的 FFmpeg 或 pkg-config 找到的 FFmpeg 4 开发库。缺失时，自动从官方 GitHub 仓库获取 n4.4.9 标签，在项目的 `.runtime/ffmpeg-4.4.9` 下安装头文件和共享库，并重新配置 Decord。首次编译需要额外时间，默认使用 4 个编译任务，可设 `BUILD_JOBS=2`。已有兼容库时可用 `FFMPEG_DIR` 指定含 `include/` 和 `lib/` 的安装前缀。脚本无需 sudo。若服务器只有 CUDA 运行库，可以先用 `--decoder opencv`。GPU 模式遇到错误会停止，不会静默回退。
 
 每个 GPU 进程使用本地设备 0。开始 SAM3 会话时仅为该线程的目标视频临时适配同步 VideoCapture 读取，保留 SAM3 原有缩放、归一化和 CPU 视频缓存。控制台可能仍显示上游固定的 OpenCV 进度条标题。Decord 返回的 GPU 帧会传回 CPU，按原始分辨率保存种子和纠偏所需的局部图像。开启预览时，输出区间会缓存整帧供 PyAV 写视频，1280×720 的 900 帧额外约 2.32 GiB，批处理推荐 `--no-preview`。每次推理只顺序读取一次输入，包含只输出部分帧的情形。单独运行的检测、检查和离线预览工具仍沿用原有读取方式。
 
