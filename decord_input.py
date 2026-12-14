@@ -1,4 +1,4 @@
-"""One sequential NVDEC pass per SAM3 session, including prompt crops."""
+"""One sequential Decord pass per SAM3 session, including prompt crops."""
 from contextlib import contextmanager
 from pathlib import Path
 from threading import get_ident
@@ -8,6 +8,12 @@ import cv2
 import numpy as np
 
 from inspect_cam_masks import crop_bounds
+
+
+def open_cpu_reader(path, threads):
+    import decord
+    return decord.VideoReader(str(path), ctx=decord.cpu(0), num_threads=threads,
+                              fault_tol="0.00000001")
 
 
 def open_gpu_reader(path):
@@ -24,7 +30,9 @@ def open_gpu_reader(path):
 
 
 class DecordInput:
-    def __init__(self, path, cam, boxes_by_id, preview_range):
+    def __init__(self, path, cam, boxes_by_id, preview_range, decoder="decord-cpu", threads=2):
+        self.decoder = decoder
+        self.threads = threads
         self.path = Path(path).resolve()
         self.w, self.h, self.count = cam["width"], cam["height"], cam["frames"]
         self.preview_range = preview_range
@@ -54,7 +62,8 @@ class DecordInput:
             if self.reader is not None or self.index:
                 raise RuntimeError("SAM3 requested a second video reader")
             start = perf_counter()
-            self.reader = open_gpu_reader(path)
+            self.reader = (open_cpu_reader(path, self.threads) if self.decoder == "decord-cpu"
+                           else open_gpu_reader(path))
             if len(self.reader) != self.count:
                 raise ValueError(f"Decord reports {len(self.reader)} frames, index has {self.count}")
             self.seconds += perf_counter() - start
@@ -98,8 +107,9 @@ class DecordInput:
             decoded = self.reader.next()
         except StopIteration as exc:
             raise ValueError(f"Decord ended early at frame {f}") from exc
-        if decoded.ctx.device_type != 2:  # DLPack kDLCUDA
-            raise RuntimeError("Decord did not return a CUDA frame")
+        expected = 1 if self.decoder == "decord-cpu" else 2  # DLPack CPU / CUDA
+        if decoded.ctx.device_type != expected:
+            raise RuntimeError(f"Unexpected frame device for {self.decoder}: {decoded.ctx}")
         rgb = decoded.asnumpy()
         if rgb.shape != (self.h, self.w, 3) or rgb.dtype != np.uint8:
             raise ValueError(f"Unexpected Decord frame {f}: {rgb.shape} {rgb.dtype}")
