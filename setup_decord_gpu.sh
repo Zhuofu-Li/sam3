@@ -36,6 +36,59 @@ with TemporaryDirectory() as folder:
 PY
 }
 
+ffmpeg_ready() {
+  local prefix="$1" lib
+  for lib in avcodec avformat avutil avdevice avfilter swresample; do
+    [[ -f "$prefix/include/lib$lib/$lib.h" && -f "$prefix/lib/lib$lib.so" ]] || return 1
+  done
+}
+
+prepare_ffmpeg() {
+  # This Decord revision uses FFmpeg 4's AVCodec ** API.
+  local version=4.4.9
+  local prefix="$root/.runtime/ffmpeg-$version"
+  local source="$root/.runtime/ffmpeg-src-$version"
+  local -a flags=()
+  if [[ -n "${FFMPEG_DIR:-}" ]]; then
+    if ! ffmpeg_ready "$FFMPEG_DIR"; then
+      echo "Invalid FFMPEG_DIR=$FFMPEG_DIR: expected development headers in include/ and six .so libraries in lib/. Unset FFMPEG_DIR to auto-build." >&2
+      exit 1
+    fi
+    FFMPEG_DIR="$(cd "$FFMPEG_DIR" && pwd -P)"
+    return
+  fi
+  if [[ -f "$prefix/.complete" ]] && ffmpeg_ready "$prefix"; then
+    echo "Reusing project FFmpeg $version"
+  elif command -v pkg-config >/dev/null && pkg-config --exists \
+      'libavcodec >= 58' 'libavcodec < 59' libavformat libavutil libavdevice libavfilter libswresample; then
+    echo "Using FFmpeg 4 development libraries from pkg-config"
+    return
+  else
+    echo "Building FFmpeg $version development libraries under $prefix"
+    if [[ ! -d "$source/.git" ]]; then
+      git clone --depth 1 --branch "n$version" https://github.com/FFmpeg/FFmpeg.git "$source"
+    fi
+    if ! command -v nasm >/dev/null && ! command -v yasm >/dev/null; then
+      flags+=(--disable-x86asm)
+    fi
+    (
+      cd "$source"
+      ./configure --prefix="$prefix" --libdir="$prefix/lib" --enable-shared \
+        --disable-static --enable-pic --disable-doc --disable-programs \
+        --disable-autodetect --disable-network --disable-debug \
+        --extra-ldflags="-Wl,-rpath,$prefix/lib" "${flags[@]}"
+      make -j"${BUILD_JOBS:-4}"
+      make install
+    )
+    if ! ffmpeg_ready "$prefix"; then
+      echo "FFmpeg installation incomplete in $prefix" >&2
+      exit 1
+    fi
+    touch "$prefix/.complete"
+  fi
+  FFMPEG_DIR="$prefix"
+}
+
 if check_gpu > "$TMPDIR/decord-probe.log" 2>&1; then
   cat "$TMPDIR/decord-probe.log"
   exit 0
@@ -57,8 +110,11 @@ else
   fi
   git -C "$src" submodule update --init --recursive
   git -C "$src" rev-parse HEAD
+  prepare_ffmpeg
   opts=(-DUSE_CUDA="$cuda" -DCMAKE_CUDA_COMPILER="$cuda/bin/nvcc" -DCMAKE_BUILD_TYPE=Release)
   if [[ -n "${FFMPEG_DIR:-}" ]]; then
+    echo "FFMPEG_DIR=$FFMPEG_DIR"
+    export PKG_CONFIG_PATH="$FFMPEG_DIR/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     opts+=(-DFFMPEG_DIR="$FFMPEG_DIR" -DCMAKE_BUILD_RPATH="$FFMPEG_DIR/lib")
   fi
   if [[ -z "${NVCUVID_LIB:-}" ]] && command -v ldconfig >/dev/null; then
@@ -68,7 +124,7 @@ else
     opts+=(-DCUDA_NVCUVID_LIBRARY="$NVCUVID_LIB")
   fi
   export PATH="$venv/bin:$PATH"
-  cmake -S "$src" -B "$src/build" "${opts[@]}"
+  cmake --fresh -S "$src" -B "$src/build" "${opts[@]}"
   cmake --build "$src/build" --parallel "${BUILD_JOBS:-4}"
   "$py" -m pip install --no-build-isolation --no-deps --force-reinstall "$src/python"
 fi
