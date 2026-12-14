@@ -56,7 +56,7 @@ def detect_and_track(video, checkpoint):
     return detections
 
 
-def write_video(video, output, detections, *, overlay=None, frame_range=None):
+def write_video(video, output, detections, *, overlay=None, frame_range=None, frame_source=None):
     import av
 
     with av.open(str(video)) as source:
@@ -69,30 +69,30 @@ def write_video(video, output, detections, *, overlay=None, frame_range=None):
         encoded = Path(temp_dir) / "encoded.mp4"
         if encoder and encoder != "libx265":
             try:
-                encode_video(video, encoded, detections, encoder, rate, overlay, frame_range)
+                encode_video(video, encoded, detections, encoder, rate, overlay, frame_range, frame_source)
             except (av.FFmpegError, av.codec.codec.UnknownCodecError) as error:
                 print(f"Could not encode {source_codec} ({error}). Retrying with H.265.")
             else:
                 encoded.rename(output)
                 return source_codec
 
-        encode_video(video, encoded, detections, "libx265", rate, overlay, frame_range)
+        encode_video(video, encoded, detections, "libx265", rate, overlay, frame_range, frame_source)
         encoded.rename(output)
         return "hevc"
 
 
-def encode_video(video, output, detections, encoder, rate, overlay=None, frame_range=None):
+def encode_video(video, output, detections, encoder, rate, overlay=None, frame_range=None, frame_source=None):
     import av
     import cv2
     from fractions import Fraction
 
-    capture = cv2.VideoCapture(str(video))
+    capture = cv2.VideoCapture(str(video)) if frame_source is None else None
     try:
-        fps = capture.get(cv2.CAP_PROP_FPS)
+        fps = capture.get(cv2.CAP_PROP_FPS) if capture is not None else frame_source[1]
         first, stop = frame_range if frame_range is not None else (0, None)
-        if first and not capture.set(cv2.CAP_PROP_POS_FRAMES, first):
+        if capture is not None and first and not capture.set(cv2.CAP_PROP_POS_FRAMES, first):
             raise RuntimeError(f"Cannot seek to frame {first}")
-        ok, frame = capture.read()
+        ok, frame = capture.read() if capture is not None else (True, frame_source[0](first))
         if not ok or (not rate and (not math.isfinite(fps) or fps <= 0)):
             raise RuntimeError(f"Could not read video frames or FPS: {video}")
 
@@ -128,12 +128,13 @@ def encode_video(video, output, detections, encoder, rate, overlay=None, frame_r
                 frame_index += 1
                 if frame_index == stop:
                     break
-                ok, frame = capture.read()
+                ok, frame = capture.read() if capture is not None else (True, frame_source[0](frame_index))
             if stop is not None and frame_index != stop:
                 raise RuntimeError(f"Video ended before frame {stop}")
             container.mux(stream.encode())
     finally:
-        capture.release()
+        if capture is not None:
+            capture.release()
 
 
 def main():
