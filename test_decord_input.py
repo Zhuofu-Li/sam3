@@ -80,7 +80,7 @@ class DecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("sys.modules", modules), \
                 patch.object(app, "make_segmenter", return_value=segment), \
                 patch("decord_input.open_cpu_reader", side_effect=[short, Reader(1)]), \
-                patch.object(Reader, "__len__", lambda reader: 25 if reader is short else 30):
+                patch.object(Reader, "__len__", lambda reader: 27 if reader is short else 30):
             args = SimpleNamespace(output=Path(tmp), index=Path("index.json"), checkpoint="test", count=1, frames=None,
                                    decoder="decord-cpu", decode_threads=2, joint_propagation=False,
                                    mask_format="npz", no_preview=True, layout="auto", frame_offset=0,
@@ -95,7 +95,7 @@ class DecordTest(unittest.TestCase):
             app.finish_run(args, selected, started, {}, None)
             report = json.loads((args.output/"benchmark.json").read_text(encoding="utf8"))
             self.assertEqual(list(report["samples"]), ["good"])
-            self.assertIn("25", report["skipped"]["bad"]["reason"])
+            self.assertIn("27", report["skipped"]["bad"]["reason"])
             self.assertAlmostEqual(report["video_fps"] * report["elapsed"], 30)
             with self.assertRaises(SystemExit):
                 app.finish_run(args, selected[:1], started, {}, None)
@@ -152,8 +152,8 @@ class DecordTest(unittest.TestCase):
         args = SimpleNamespace(mask_format="npz", layout="auto", frame_offset=0, no_preview=False,
                                max_extrapolation_seconds=3, iou=.4, max_untrusted_frames=5,
                                decode_threads=2, joint_propagation=True, decoder="decord-cpu")
-        for indexed, limit, expected in [(26, None, 30), (34, None, 30), (27, None, 30),
-                                         (33, None, 30), (29, 29, 29), (31, 25, 25)]:
+        for indexed, limit, expected in [(28, None, 30), (32, None, 30),
+                                         (29, 29, 29), (31, 25, 25)]:
             cam = dict(fps=4, width=64, height=24, frames=indexed)
             args.frames = limit
             track = sample_tracks()[1]
@@ -172,12 +172,12 @@ class DecordTest(unittest.TestCase):
                 self.assertEqual(preview.call_args.args[5][0](expected-1)[0,0,2], expected-1)
                 lines = (dest/"frames.csv").read_text().splitlines()
                 self.assertEqual(len(lines), expected+1)
-                if indexed == 27:
+                if indexed == 28:
                     self.assertTrue(any(line.startswith("29,2,-,extrapolated,") for line in lines))
 
     def test_mismatch_restores_reader(self):
         original = cv2.VideoCapture
-        source = DecordInput("bad.mp4", dict(width=64, height=24, frames=25), {}, range(0))
+        source = DecordInput("bad.mp4", dict(width=64, height=24, frames=27), {}, range(0))
         with patch("decord_input.open_cpu_reader", return_value=Reader(1)):
             with self.assertRaises(ValueError), source.during_session_start():
                 cv2.VideoCapture("bad.mp4")

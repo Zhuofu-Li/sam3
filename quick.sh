@@ -13,4 +13,4 @@ echo "使用权重 $checkpoint"
 out="output/chunk_masks_$(date +%Y%m%d_%H%M%S)"
 echo "输出目录 $out"
 exec "$python" propagate_cam_masks.py "$out" --checkpoint "$checkpoint" \
-  --count 5 --joint-propagation --gpus 0 1 2 3 4
+  --count 1 --joint-propagation --gpus 0

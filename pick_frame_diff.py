@@ -1,4 +1,4 @@
-"""Pick five cam_1 traffic-light videos with an absolute frame difference of 3 or 4."""
+"""Pick five cam_1 traffic-light videos with a nonzero frame difference within tolerance."""
 import argparse
 import csv
 import json
@@ -8,7 +8,7 @@ import shlex
 import subprocess
 import sys
 
-from decord_input import open_cpu_reader
+from decord_input import FRAME_TOLERANCE, open_cpu_reader
 from inspect_cam_masks import frame_origin
 from propagate_cam_masks import DEFAULT_INDEX, eligible_samples, index_root, index_samples
 
@@ -16,7 +16,7 @@ from propagate_cam_masks import DEFAULT_INDEX, eligible_samples, index_root, ind
 def check_video(path, indexed):
     reader = open_cpu_reader(path, 2)
     count = len(reader)
-    if count <= 0 or abs(count - indexed) not in (3, 4):
+    if count <= 0 or not 0 < abs(count - indexed) <= FRAME_TOLERANCE:
         return None
     # Only scan matching videos to catch an early EOF before starting SAM3.
     for _ in range(count):
@@ -93,7 +93,7 @@ def main():
         index = json.load(file)
     chosen = pick(args, index)
     if not chosen:
-        raise SystemExit("未找到帧数相差 3 或 4 帧的可用视频")
+        raise SystemExit(f"未找到帧数相差 1 至 {FRAME_TOLERANCE} 帧的可用视频")
     args.output.mkdir(parents=True)
     selected = args.output / "selected.json"
     selected.write_text(json.dumps(subset(index, chosen, args.index.parent), ensure_ascii=False), encoding="utf8")

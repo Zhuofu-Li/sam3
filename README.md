@@ -84,9 +84,9 @@ TMPDIR="$PWD/.tmp" PIP_CACHE_DIR="$PWD/.cache/pip" .runtime/venv/bin/python -m p
 
 `--count 32` 表示目标为 32 条成功结果。多卡运行时，每张卡加载一次模型，空闲后领取下一条任务。指定 `--sample-id` 时只处理该样本。
 
-两个 Decord 模式允许视频总帧数与索引相差最多 4 帧（含 4 帧）。按 Decord 报告并完整读出的帧数确定视频长度，仍遵守 `--start` 和 `--frames`。默认假设差异在片尾，已有框沿用原帧号。视频较短时丢弃越界框，较长时新增帧按现有外推规则处理。中途丢帧可能使后续框错位。可在 `timing.json` 中核对 `indexed_frames` 和 `decoded_frames`。
+两个 Decord 模式允许视频总帧数与索引相差最多 2 帧（含 2 帧）。按 Decord 报告并完整读出的帧数确定视频长度，仍遵守 `--start` 和 `--frames`。默认假设差异在片尾，已有框沿用原帧号。视频较短时丢弃越界框，较长时新增帧按现有外推规则处理。中途丢帧可能使后续框错位。可在 `timing.json` 中核对 `indexed_frames` 和 `decoded_frames`。
 
-相差超过 4 帧、解码提前结束、调整后输出区间为空或所有框均越界时，跳过该样本并按索引顺序补位。其他异常仍会中止对应工作进程。
+相差超过 2 帧、解码提前结束、调整后输出区间为空或所有框均越界时，跳过该样本并按索引顺序补位。其他异常仍会中止对应工作进程。
 
 跳过的样本目录只含 `skipped.json`。整批报告 `benchmark.json` 用 `requested`、`completed` 记录目标数和成功数，`samples` 列出成功结果，`skipped` 汇总跳过原因。吞吐按成功样本和整批耗时计算。候选用完仍未达标时，程序保留已有结果，写完报告后提示缺口并返回非零退出码。含跳过样本的报告不参与加速比或解码器对比。
 
@@ -106,7 +106,7 @@ done
 
 ### 快速试跑
 
-服务器完成环境和权重配置后，在仓库根目录运行 `git pull --ff-only && ./quick.sh`。脚本使用 GPU 0 至 4 试跑 5 条视频，在 `output/chunk_masks_日期_时间/<样本ID>/` 生成分段掩码和 `preview.mp4`。默认使用项目配置的索引，可通过 `SAM3_INDEX=/path/to/chunks.json ./quick.sh` 指定新索引。
+服务器完成环境和权重配置后，在仓库根目录运行 `git pull --ff-only && ./quick.sh`。脚本使用 GPU 0 试跑 1 条视频，在 `output/chunk_masks_日期_时间/<样本ID>/` 生成分段掩码和 `preview.mp4`。默认使用项目配置的索引，可通过 `SAM3_INDEX=/path/to/chunks.json ./quick.sh` 指定新索引。
 
 ### 用清晰框播种并检查传播漂移
 

@@ -9,7 +9,7 @@ import numpy as np
 
 from inspect_cam_masks import crop_bounds
 
-FRAME_TOLERANCE = 4
+FRAME_TOLERANCE = 2
 
 
 class FrameCountMismatch(ValueError):
