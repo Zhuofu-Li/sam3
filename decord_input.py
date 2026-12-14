@@ -9,6 +9,12 @@ import numpy as np
 
 from inspect_cam_masks import crop_bounds
 
+FRAME_TOLERANCE = 4
+
+
+class FrameCountMismatch(ValueError):
+    """The indexed video length disagrees with Decord's count or end of stream."""
+
 
 def open_cpu_reader(path, threads):
     import decord
@@ -34,7 +40,8 @@ class DecordInput:
         self.decoder = decoder
         self.threads = threads
         self.path = Path(path).resolve()
-        self.w, self.h, self.count = cam["width"], cam["height"], cam["frames"]
+        self.w, self.h = cam["width"], cam["height"]
+        self.indexed_count = self.count = cam["frames"]
         self.preview_range = preview_range
         self.regions = {}
         for boxes in boxes_by_id.values():
@@ -64,8 +71,9 @@ class DecordInput:
             start = perf_counter()
             self.reader = (open_cpu_reader(path, self.threads) if self.decoder == "decord-cpu"
                            else open_gpu_reader(path))
-            if len(self.reader) != self.count:
-                raise ValueError(f"Decord reports {len(self.reader)} frames, index has {self.count}")
+            self.count = len(self.reader)
+            if not self.count or abs(self.count - self.indexed_count) > FRAME_TOLERANCE:
+                raise FrameCountMismatch(f"Decord reports {self.count} frames, index has {self.indexed_count}")
             self.seconds += perf_counter() - start
             return self
 
@@ -106,7 +114,8 @@ class DecordInput:
         try:
             decoded = self.reader.next()
         except StopIteration as exc:
-            raise ValueError(f"Decord ended early at frame {f}") from exc
+            raise FrameCountMismatch(f"Decord ended after {f} frames, reported {self.count}, "
+                                     f"index has {self.indexed_count}") from exc
         expected = 1 if self.decoder == "decord-cpu" else 2  # DLPack CPU / CUDA
         if decoded.ctx.device_type != expected:
             raise RuntimeError(f"Unexpected frame device for {self.decoder}: {decoded.ctx}")

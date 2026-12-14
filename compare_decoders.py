@@ -10,6 +10,8 @@ from mask_archive import MaskArchive
 
 def compare(before, after):
     a, b = [json.loads((d/"benchmark.json").read_text(encoding="utf8")) for d in (before, after)]
+    if a.get("skipped") or b.get("skipped"):
+        raise ValueError("Cannot compare incomplete runs. See skipped in benchmark.json.")
     decoder = b["config"].pop("decoder", None)
     if a["config"].pop("decoder", "opencv") != "opencv" or decoder not in ("decord-cpu","decord-gpu"):
         raise ValueError("Expected OpenCV followed by Decord")

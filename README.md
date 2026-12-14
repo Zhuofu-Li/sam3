@@ -82,6 +82,14 @@ TMPDIR="$PWD/.tmp" PIP_CACHE_DIR="$PWD/.cache/pip" .runtime/venv/bin/python -m p
 
 保留 `--decoder opencv` 作为对照。`--decoder decord-gpu` 仅适用于已单独安装 CUDA 版 Decord 的环境。CPU 版直接使用 [PyPI 预编译包](https://pypi.org/project/decord/0.6.0/)，不要求安装 FFmpeg 开发库。
 
+`--count 32` 表示目标为 32 条成功结果。多卡运行时，每张卡加载一次模型，空闲后领取下一条任务。指定 `--sample-id` 时只处理该样本。
+
+两个 Decord 模式允许视频总帧数与索引相差最多 4 帧（含 4 帧）。按 Decord 报告并完整读出的帧数确定视频长度，仍遵守 `--start` 和 `--frames`。默认假设差异在片尾，已有框沿用原帧号。视频较短时丢弃越界框，较长时新增帧按现有外推规则处理。中途丢帧可能使后续框错位。可在 `timing.json` 中核对 `indexed_frames` 和 `decoded_frames`。
+
+相差超过 4 帧、解码提前结束、调整后输出区间为空或所有框均越界时，跳过该样本并按索引顺序补位。其他异常仍会中止对应工作进程。
+
+跳过的样本目录只含 `skipped.json`。整批报告 `benchmark.json` 用 `requested`、`completed` 记录目标数和成功数，`samples` 列出成功结果，`skipped` 汇总跳过原因。吞吐按成功样本和整批耗时计算。候选用完仍未达标时，程序保留已有结果，写完报告后提示缺口并返回非零退出码。含跳过样本的报告不参与加速比或解码器对比。
+
 在相同 GPU 上依次跑两次，使用同一份索引和权重。默认为项目权重，也可以给两条命令同时指定 `--checkpoint`。
 
 ```bash
@@ -95,6 +103,10 @@ done
 ```
 
 比较整次运行时间，包含视频加载。单独的跟踪耗时不含初次会话加载。比较工具按 ID 和原始帧号统计像素 IoU，排除两边都为空的帧。它衡量两组输出的一致性，真实精度需结合标注或人工检查。
+
+### 快速试跑
+
+服务器完成环境和权重配置后，在仓库根目录运行 `git pull --ff-only && ./quick.sh`。当前脚本筛选 5 条帧数相差 3 或 4 帧的不同视频，使用 GPU 0 至 4 联合传播并生成预览。每次运行都会创建 `output/frame_diff_日期_时间/`，其中 `videos.csv` 记录帧数差，`results/<样本ID>/preview.mp4` 用于查看效果。
 
 ### 用清晰框播种并检查传播漂移
 

@@ -7,6 +7,8 @@ import multiprocessing
 import os
 from collections import deque
 from contextlib import ExitStack, closing
+from itertools import islice
+from multiprocessing.connection import wait
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -14,6 +16,7 @@ from time import perf_counter
 import cv2
 import numpy as np
 
+from decord_input import DecordInput, FRAME_TOLERANCE, FrameCountMismatch
 from inspect_cam_masks import frame_origin, make_segmenter, pixel_box
 from track_traffic_lights import write_video
 from mask_archive import save_masks
@@ -324,7 +327,6 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
     if not math.isfinite(fps) or fps <= 0:
         raise ValueError("Indexed FPS must be positive to calculate extrapolation length")
     max_extra = math.floor(args.max_extrapolation_seconds * fps)
-    records = {f: [] for f in range(first,stop)}
     save_png = args.mask_format == "png"
     timings["format"] = args.mask_format.upper()
     timings["stats"] = {}
@@ -359,17 +361,32 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
             boxes_by_id[track["id"]] = {origin+i:pixel_box(raw,w,h) for i,raw in enumerate(track["boxes"])
                                        if raw is not None and 0 <= origin+i < cam["frames"]}
         if args.decoder in ("decord-cpu", "decord-gpu"):
-            from decord_input import DecordInput
+            # Reserve preview coverage for a longer tail, respecting explicit frame limits.
+            limit = getattr(args, "frames", None)
+            if stop == cam["frames"]:
+                stop = first + limit if limit else stop + FRAME_TOLERANCE
             frames = DecordInput(video, cam, boxes_by_id, range(0) if args.no_preview else range(first, stop),
                                  decoder=args.decoder, threads=args.decode_threads)
             with frames.during_session_start():
                 start_session()
+            stop = min(stop, frames.count)
+            if first >= stop:
+                raise FrameCountMismatch(f"Output starts at {first}, video has only {frames.count} frames")
+            if frames.count != cam["frames"]:
+                print(f"{video} 索引 {cam['frames']} 帧，实际 {frames.count} 帧，输出 [{first}, {stop})", flush=True)
+                for obj, boxes in boxes_by_id.items():
+                    boxes_by_id[obj] = {f: box for f, box in boxes.items() if f < frames.count}
+                if not any(boxes_by_id.values()):
+                    raise FrameCountMismatch("All indexed boxes are outside the decoded video")
+            timings.update(indexed_frames=cam["frames"], decoded_frames=frames.count)
             timings.update(decode_cache=frames.seconds, cache_bytes=frames.cache_bytes)
             if not args.no_preview:
                 preview_source = (frames.preview_frame, fps)
         else:
             frames = resources.enter_context(closing(Frames(video,(w,h))))
             start_session()
+        timings["output_stop"] = stop
+        records = {f: [] for f in range(first,stop)}
         started = perf_counter()
         ranked = seed_candidates(frames, boxes_by_id, first, stop)
         timings["seed"] = perf_counter() - started
@@ -486,10 +503,18 @@ def print_timing_summary(summaries, elapsed):
 
 def finish_run(a, selected, started, config, baseline):
     elapsed = perf_counter()-started
-    rows = {name: json.loads((a.output/name/"timing.json").read_text(encoding="utf8"))
-            for name, *_ in selected}
+    rows, skipped = {}, {}
+    frames = 0
+    for name, _, _, first, stop in selected:
+        target = a.output/name
+        marker = target/"skipped.json"
+        if marker.is_file():
+            skipped[name] = json.loads(marker.read_text(encoding="utf8"))
+            continue
+        rows[name] = json.loads((target/"timing.json").read_text(encoding="utf8"))
+        frames += rows[name]["output_stop"]-first
+    config["videos"] = video_config(selected, rows, a.frames)
     tracking = sum(t["tracking"] for t in rows.values())
-    frames = sum(stop-first for _, _, _, first, stop in selected)
     mode = "joint" if a.joint_propagation else "serial"
     stats = [info for t in rows.values() for info in t["stats"].values()]
     report = dict(mode=mode, config=config, elapsed=elapsed, tracking=tracking,
@@ -498,8 +523,9 @@ def finish_run(a, selected, started, config, baseline):
                   nonempty=sum(s["nonempty"] for s in stats),
                   corrections=sum(s["corrections"] for s in stats),
                   stream_frames=sum(t["stream_frames"] for t in rows.values()),
-                  max_active=max(t["max_active"] for t in rows.values()), samples=rows)
-    lines = [f"\n========== 全部 {len(rows)} 个样本 / {mode} / {a.decoder} ==========",
+                  max_active=max((t["max_active"] for t in rows.values()), default=0),
+                  samples=rows, skipped=skipped, requested=a.count, completed=len(rows))
+    lines = [f"\n========== 成功 {len(rows)}，跳过 {len(skipped)} / {mode} / {a.decoder} ==========",
              f"整批实际耗时（含索引和模型加载）{elapsed:.2f}s  "
              f"吞吐 {report['samples_per_hour']:.2f} 视频/小时  {frames/elapsed:.2f} 原视频帧/秒",
              f"各样本累计跟踪 {tracking:.2f}s  保存 {sum(t['storage'] for t in rows.values()):.2f}s  "
@@ -510,7 +536,11 @@ def finish_run(a, selected, started, config, baseline):
     for gpu in sorted({t["gpu"] for t in rows.values()}):
         batch = [t for t in rows.values() if t["gpu"] == gpu]
         lines.append(f"GPU {gpu}  {len(batch)} 个样本  样本处理合计 {sum(t['total'] for t in batch):.2f}s")
-    if baseline:
+    if baseline and (skipped or baseline.get("skipped")):
+        lines.append("有样本被跳过，未计算加速比")
+    elif baseline and baseline["config"] != config:
+        lines.append("实际输出帧范围不一致，未计算加速比")
+    elif baseline:
         ratio = baseline["elapsed"]/elapsed
         report["speedup"] = ratio
         lines.append(f"串行 {baseline['elapsed']:.2f}s / 联合 {elapsed:.2f}s = {ratio:.3f}x，"
@@ -521,6 +551,128 @@ def finish_run(a, selected, started, config, baseline):
     path = a.output/"benchmark.json"
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
     print("\n".join(lines + [f"计时报告 {path}"]), flush=True)
+    if len(rows) < a.count:
+        raise SystemExit(f"候选样本已用完，成功 {len(rows)}/{a.count}，缺少 {a.count-len(rows)} 条。")
+
+
+def video_config(selected, rows, limit):
+    videos = []
+    for name, _, tracks, first, stop in selected:
+        # Reapply this run's requested window even when checking a previous report.
+        count = rows.get(name, {}).get("decoded_frames")
+        if count is not None:
+            stop = min(count, first + limit) if limit else count
+        videos.append([name, first, stop, [track["id"] for track in tracks]])
+    return videos
+
+
+def eligible_samples(a, samples, devices):
+    seen = set()
+    for sample in samples:
+        name = sample["sample_id"]
+        if a.sample_id and name!=a.sample_id:
+            continue
+        cam = sample["cameras"].get("cam_1")
+        if not cam:
+            continue
+        tracks = [t for t in cam["annotations"]["rfdetr"] if t["label"]=="traffic light"]
+        ids = [t["id"] for t in tracks]
+        if any(type(i) is not int for i in ids) or len(set(ids))!=len(ids):
+            raise ValueError(f"{name}: expected unique integer track IDs")
+        valid = []
+        for track in tracks:
+            origin = frame_origin(track, cam["frames"], a.layout, a.frame_offset)
+            valid.extend(origin + i for i, box in enumerate(track["boxes"])
+                         if box is not None and 0 <= origin + i < cam["frames"])
+        if not valid:
+            continue
+        first = a.start
+        stop = min(cam["frames"], first+a.frames) if a.frames else cam["frames"]
+        if first >= stop:
+            continue
+        if devices and not a.sample_id and not any(first <= f < stop for f in valid):
+            continue
+        if Path(name).name!=name or name in ("",".",".."):
+            raise ValueError("Invalid sample directory name")
+        if name in seen:
+            raise ValueError(f"Duplicate sample ID: {name}")
+        seen.add(name)
+        yield name, cam, tracks, first, stop
+        if a.sample_id:
+            return
+
+
+def add_replacement(selected, candidates):
+    replacement = next(candidates, None)
+    if replacement is not None:
+        selected.append(replacement)
+
+
+def local_jobs(a, selected, candidates):
+    # A skipped job adds one slot to the end of the pending list.
+    for job in selected:
+        yield job
+        if (a.output/job[0]/"skipped.json").is_file():
+            add_replacement(selected, candidates)
+
+
+def gpu_worker(a, device, connection):
+    def jobs():
+        for job in iter(connection.recv, None):
+            yield job
+            connection.send((a.output/job[0]/"skipped.json").is_file())
+
+    with connection:
+        run_batch(a, jobs(), device)
+
+
+def run_workers(a, devices, selected, candidates):
+    ctx = multiprocessing.get_context("spawn")
+    workers = []
+    active = {}
+    dispatched = 0
+    try:
+        for device in devices[:len(selected)]:
+            parent, child = ctx.Pipe()
+            proc = ctx.Process(target=gpu_worker, args=(a, device, child))
+            proc.start()
+            child.close()
+            workers.append((device, proc, parent))
+            active[parent] = device
+        ready = list(active)
+        while active:
+            for channel in ready:
+                if dispatched == len(selected):
+                    channel.send(None)
+                    del active[channel]
+                    continue
+                job = selected[dispatched]
+                print(f"GPU {active[channel]} -> {job[0]}", flush=True)
+                channel.send(job)
+                dispatched += 1
+            if not active:
+                break
+            ready = []
+            for channel in wait(active):
+                try:
+                    skipped = channel.recv()
+                except (EOFError, ConnectionResetError):
+                    del active[channel]
+                    continue
+                if skipped:
+                    add_replacement(selected, candidates)
+                ready.append(channel)
+        for _, proc, _ in workers:
+            proc.join()
+    finally:
+        for _, proc, channel in workers:
+            channel.close()
+            if proc.is_alive():
+                proc.terminate()
+            proc.join()
+    failed = [device for device, proc, _ in workers if proc.exitcode]
+    if failed:
+        raise SystemExit(f"Failed GPU workers: {failed}")
 
 
 def main():
@@ -538,7 +690,7 @@ def main():
     p.add_argument("--joint-propagation", action="store_true", help="Track overlapping IDs in one propagation stream")
     p.add_argument("--compare-with", type=Path, help="Serial benchmark.json for the same videos and settings")
     p.add_argument("--sample-id")
-    p.add_argument("--count",type=int,help="Number of eligible cam_1 samples (default: one per GPU)")
+    p.add_argument("--count",type=int,help="Target number of successful cam_1 samples (default: one per GPU)")
     p.add_argument("--gpus",type=int,nargs="+",help="GPU indices within the visible devices, e.g. --gpus 0 1 2")
     p.add_argument("--start",type=int,default=0,help="Zero-based output start (default 0)")
     p.add_argument("--frames",type=int,help="Maximum preview and mask frames per sample")
@@ -575,84 +727,34 @@ def main():
         p.error("Extrapolation seconds must be finite and nonnegative; untrusted frames must be positive")
     with a.index.open(encoding="utf-8-sig") as file:
         samples = index_samples(json.load(file), a.sample_id)
-    selected = []
-    for sample in samples:
-        name = sample["sample_id"]
-        if a.sample_id and name!=a.sample_id:
-            continue
-        cam = sample["cameras"].get("cam_1")
-        if not cam:
-            continue
-        tracks = [t for t in cam["annotations"]["rfdetr"] if t["label"]=="traffic light"]
-        ids = [t["id"] for t in tracks]
-        if any(type(i) is not int for i in ids) or len(set(ids))!=len(ids):
-            raise ValueError(f"{name}: expected unique integer track IDs")
-        valid = []
-        for track in tracks:
-            origin = frame_origin(track, cam["frames"], a.layout, a.frame_offset)
-            valid.extend(origin + i for i, box in enumerate(track["boxes"])
-                         if box is not None and 0 <= origin + i < cam["frames"])
-        if not valid:
-            continue
-        first = a.start
-        stop = min(cam["frames"], first+a.frames) if a.frames else cam["frames"]
-        if first >= stop:
-            continue
-        if devices and not a.sample_id and not any(first <= f < stop for f in valid):
-            continue
-        if Path(name).name!=name or name in ("",".",".."):
-            raise ValueError("Invalid sample directory name")
-        selected.append((name,cam,tracks,first,stop))
-        if len(selected)>=a.count:
-            break
+    candidates = eligible_samples(a, samples, devices)
+    selected = list(islice(candidates, a.count))
     if not selected:
         p.error("No matching sample with usable boxes and a nonempty output window")
     if len(selected) < a.count:
         print(f"仅找到 {len(selected)} 个有效样本，少于请求的 {a.count} 个", flush=True)
     if not a.checkpoint.is_file():
         p.error("Checkpoint file missing")
-    del samples
     config = dict(index=str(a.index.resolve()), checkpoint=str(a.checkpoint.resolve()),
                   devices=devices, iou=a.iou, layout=a.layout, offset=a.frame_offset,
                   extra=limit, untrusted=a.max_untrusted_frames, preview=not a.no_preview,
-                  mask_format=a.mask_format, decoder=a.decoder,
-                  videos=[[name,first,stop,[t["id"] for t in tracks]]
-                          for name,cam,tracks,first,stop in selected])
+                  mask_format=a.mask_format, decoder=a.decoder)
     if a.decoder == "decord-cpu":
         config["decode_threads"] = a.decode_threads
     baseline = None
     if a.compare_with:
         baseline = json.loads(a.compare_with.read_text(encoding="utf8"))
+        if baseline.get("skipped"):
+            p.error("Comparison requires a baseline without skipped samples")
+        config["videos"] = video_config(selected, baseline["samples"], a.frames)
         if not a.joint_propagation or baseline.get("mode") != "serial" or baseline.get("config") != config:
             p.error("Comparison requires joint mode and a serial report with matching samples, devices and settings")
     if (a.output/"benchmark.json").exists() or any((a.output/name).exists() for name, *_ in selected):
         p.error("Results already exist. Choose a new output directory")
-    if not devices:
-        run_batch(a, selected)
-        return finish_run(a, selected, run_started, config, baseline)
-    if len({s[0] for s in selected}) != len(selected):
-        p.error("Duplicate sample IDs in GPU batch")
-    if len(selected) < min(len(devices), a.count):
-        p.error(f"Only {len(selected)} eligible samples in this frame window")
-    ctx = multiprocessing.get_context("spawn")
-    workers = []
-    try:
-        for i, device in enumerate(devices[:len(selected)]):
-            batch = selected[i::len(devices)]
-            print(f"GPU {device} -> {', '.join(s[0] for s in batch)}", flush=True)
-            proc = ctx.Process(target=run_batch, args=(a, batch, device))
-            proc.start()
-            workers.append(proc)
-        for proc in workers:
-            proc.join()
-    finally:
-        for proc in workers:
-            if proc.is_alive():
-                proc.terminate()
-            proc.join()
-    failed = [gpu for gpu, proc in zip(devices, workers) if proc.exitcode]
-    if failed:
-        raise SystemExit(f"Failed GPU workers: {failed}")
+    if devices:
+        run_workers(a, devices, selected, candidates)
+    else:
+        run_batch(a, local_jobs(a, selected, candidates))
     finish_run(a, selected, run_started, config, baseline)
 
 
@@ -688,7 +790,16 @@ def run_batch(a, selected, device=None):
             dest = Path(temp)/"result"
             dest.mkdir()
             print(f"{name}: frames [{first}, {stop})",flush=True)
-            run_sample(video,dest,cam,tracks,first,stop,a,segment,tracker,timings=timings)
+            try:
+                run_sample(video,dest,cam,tracks,first,stop,a,segment,tracker,timings=timings)
+            except FrameCountMismatch as exc:
+                skipped = Path(temp)/"skipped"
+                skipped.mkdir()
+                info = dict(video=str(video), decoder=a.decoder, gpu=device or "default", reason=str(exc))
+                (skipped/"skipped.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf8")
+                skipped.rename(target)
+                print(f"GPU {info['gpu']} 跳过 {name}，{exc}", flush=True)
+                continue
             timings["total"] = perf_counter() - sample_started
             timings["gpu"] = device or "default"
             (dest/"timing.json").write_text(json.dumps(timings), encoding="utf8")
