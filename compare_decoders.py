@@ -8,6 +8,20 @@ import numpy as np
 from mask_archive import MaskArchive
 
 
+def archive_pairs(before, after, first, stop, ids):
+    chunks = {p.name for p in before.glob("*.npz")}
+    if chunks != {p.name for p in after.glob("*.npz")}:
+        raise ValueError(f"Different chunk files for {before.name}")
+    paths = sorted(chunks) if chunks else [f"{obj}/housing.npz" for obj in ids]
+    for path in paths:
+        old, new = [MaskArchive(folder/path) for folder in (before, after)]
+        if (old.shape != new.shape or old.first_frame != new.first_frame or len(old) != len(new)
+                or old.first_frame < first or old.first_frame + len(old) > stop
+                or (not chunks and len(old) != stop-first)):
+            raise ValueError(f"Unaligned masks: {before.name}/{path}")
+        yield path, old, new
+
+
 def compare(before, after):
     a, b = [json.loads((d/"benchmark.json").read_text(encoding="utf8")) for d in (before, after)]
     if a.get("skipped") or b.get("skipped"):
@@ -22,16 +36,13 @@ def compare(before, after):
     lost = gained = changed = 0
     worst = None
     for name, first, stop, ids in a["config"]["videos"]:
-        for obj in ids:
-            old, new = [MaskArchive(d/name/str(obj)/"housing.npz") for d in (before, after)]
-            if old.shape != new.shape or any(m.first_frame != first or len(m) != stop-first for m in (old,new)):
-                raise ValueError(f"Unaligned masks: {name}/{obj}")
-            for i in range(stop-first):
+        for path, old, new in archive_pairs(before/name, after/name, first, stop, ids):
+            for i in range(len(old)):
                 x, y = old.offsets[i+1] > old.offsets[i], new.offsets[i+1] > new.offsets[i]
                 if not x and not y:
                     continue
                 if x and y:
-                    p, q = old[first+i], new[first+i]
+                    p, q = old[old.first_frame+i], new[new.first_frame+i]
                     score = np.count_nonzero(p & q) / np.count_nonzero(p | q)
                 else:
                     score = 0.0
@@ -41,7 +52,7 @@ def compare(before, after):
                 if score < 1:
                     changed += 1
                     if worst is None or score < worst[0]:
-                        worst = (score, name, obj, first+i)
+                        worst = (score, name, path, old.first_frame+i)
     print(f"OpenCV {a['elapsed']:.2f}s / {decoder} {b['elapsed']:.2f}s = {a['elapsed']/b['elapsed']:.3f}x")
     if not scores:
         print("两组均无非空掩码，无法比较。")
@@ -49,7 +60,7 @@ def compare(before, after):
     print(f"排除双方都为空的帧后共 {len(scores)} 个目标帧，平均掩码 IoU {np.mean(scores):.5f}，"
           f"变化 {changed}，变空 {lost}，从空变非空 {gained}")
     if worst:
-        print(f"最低 IoU {worst[0]:.4f}  样本 {worst[1]}  ID {worst[2]}  原始帧 {worst[3]}")
+        print(f"最低 IoU {worst[0]:.4f}  样本 {worst[1]}  文件 {worst[2]}  原始帧 {worst[3]}")
 
 
 if __name__ == "__main__":

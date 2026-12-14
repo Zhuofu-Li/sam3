@@ -75,6 +75,53 @@ def sample_tracks():
 
 class JointTest(unittest.TestCase):
     @patch.object(app, "Frames", FakeFrames)
+    def test_chunk_archives(self):
+        from pick_frame_diff import subset
+        from render_saved_preview import read_records
+
+        args = SimpleNamespace(mask_format="npz", no_preview=True, layout="auto", decoder="opencv",
+                               frame_offset=0, max_extrapolation_seconds=3, iou=.4,
+                               max_untrusted_frames=5, joint_propagation=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"clip").mkdir()
+            dest = root/"out"
+            dest.mkdir()
+            chunks = []
+            for i, (begin, end) in enumerate([(186, 279), (277, 285)]):
+                name = f"clip__cam_1__inst2__chunk{i}"
+                path = f"clip/{name}.npz"
+                n = end-begin
+                boxes = np.tile([20+i, 4, 28+i, 16], (n, 1)).astype(np.float32)
+                if i == 0:
+                    boxes[1] = np.nan
+                    np.savez(root/path, boxes=boxes)
+                else:
+                    np.savez(root/path, boxes=boxes, scores=np.ones(n))
+                chunks.append(dict(sample_id="clip", camera="cam_1", label="traffic light",
+                                   instance_id=2, video_path="clip.mp4", video_frames=300,
+                                   width=64, height=24, fps=4, chunk_id=name, chunk_index=i,
+                                   range=[begin,end], num_frames=n, boxes_path=path))
+            index = {"chunks": chunks}
+            sample = next(app.index_samples(index, index_dir=root))
+            moved = subset(index, {"clip": ("clip.mp4",)}, root)
+            self.assertEqual(sample, next(app.index_samples(moved, index_dir=dest)))
+            cam = sample["cameras"]["cam_1"]
+            tracks = cam["annotations"]["rfdetr"]
+            self.assertIsNone(tracks[0]["boxes"][187])
+            self.assertEqual(tracks[0]["boxes"][277][0], 21)
+            app.run_sample(None, dest, cam, tracks, 0, 300, args, segment, Tracker())
+            self.assertEqual(len(list(dest.rglob("*.npz"))), 2)
+            a, b = [MaskArchive(dest/(c["chunk_id"]+".npz")) for c in chunks]
+            self.assertEqual((a.first_frame, len(a)), (186, 93))
+            self.assertEqual((b.first_frame, len(b)), (277, 8))
+            self.assertTrue(a[186].any())
+            np.testing.assert_array_equal(a[278], b[278])
+            records, first, stop = read_records(dest)
+            self.assertEqual((first,stop), (0,300))
+            self.assertIsNotNone(records[278][0][-1])
+
+    @patch.object(app, "Frames", FakeFrames)
     def test_both_directions(self):
         args = SimpleNamespace(mask_format="npz", no_preview=True, layout="auto", decoder="opencv",
                                frame_offset=0, max_extrapolation_seconds=3, iou=.4,

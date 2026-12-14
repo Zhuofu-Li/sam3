@@ -27,7 +27,35 @@ DEFAULT_INDEX = (
 )
 
 
-def index_samples(index, sample_id=None):
+def chunk_detections(chunk, index_dir):
+    if "boxes_path" not in chunk:
+        return chunk["boxes"], chunk["scores"]
+    path = index_dir / chunk["boxes_path"]
+    with np.load(path, allow_pickle=False) as data:
+        if "boxes" in data.files:
+            boxes = data["boxes"]
+        elif data.files == ["arr_0"]:
+            boxes = data["arr_0"]
+        else:
+            raise ValueError(f"{path}: missing boxes, found {data.files}")
+        scores = data["scores"] if "scores" in data.files else None
+        valid = data["valid"] if "valid" in data.files else None
+    n = chunk["num_frames"]
+    if boxes.shape != (n, 4):
+        raise ValueError(f"{path}: expected boxes ({n}, 4), got {boxes.shape}")
+    if scores is not None and scores.shape != (n,):
+        raise ValueError(f"{path}: expected scores ({n},), got {scores.shape}")
+    if valid is not None and valid.shape != (n,):
+        raise ValueError(f"{path}: expected valid ({n},), got {valid.shape}")
+    present = np.isfinite(boxes).all(axis=1) & (boxes[:, 2:] > boxes[:, :2]).all(axis=1)
+    if valid is not None:
+        present &= valid.astype(bool)
+    rows = [box.tolist() if ok else None for box, ok in zip(boxes, present)]
+    confidence = [None] * n if scores is None else [float(s) if np.isfinite(s) else None for s in scores]
+    return rows, confidence
+
+
+def index_samples(index, sample_id=None, *, index_dir=Path(".")):
     if "chunks" not in index:
         yield from index["samples"]
         return
@@ -41,19 +69,25 @@ def index_samples(index, sample_id=None):
         head = chunks[0]
         count = head["video_frames"]
         tracks = {}
+        chunk_ids = set()
         for c in sorted(chunks, key=lambda c: (c["chunk_index"], c["chunk_id"])):
             if any(c[k] != head[k] for k in ("video_path","video_frames","width","height","fps")):
                 raise ValueError(f"Inconsistent video metadata for {name}")
             begin, end = c["range"]
-            boxes, scores = c["boxes"], c["scores"]
+            chunk_id = c["chunk_id"]
+            if not chunk_id or Path(chunk_id).name != chunk_id or chunk_id in chunk_ids:
+                raise ValueError(f"Invalid or duplicate chunk ID: {chunk_id!r}")
+            chunk_ids.add(chunk_id)
+            boxes, scores = chunk_detections(c, index_dir)
             if not (0 <= begin < end <= count and
                     end-begin == c["num_frames"] == len(boxes) == len(scores)):
                 raise ValueError(f"Invalid half-open range or array lengths: {c['chunk_id']}")
             obj = c["instance_id"]
             if obj not in tracks:
                 tracks[obj] = dict(id=obj, label="traffic light", boxes=[None]*count,
-                                   range=[0,count], provenance={})
+                                   range=[0,count], provenance={}, chunks=[])
             track = tracks[obj]
+            track["chunks"].append((chunk_id, begin, end))
             for i, (box, score) in enumerate(zip(boxes, scores, strict=True)):
                 f = begin+i
                 prior = track["provenance"].get(f)
@@ -432,10 +466,8 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                 record_seconds += perf_counter() - record_started
 
             for obj in group:
-                folder = dest / str(obj)
-                folder.mkdir()
                 if save_png:
-                    (folder / "housing").mkdir()
+                    (dest / str(obj) / "housing").mkdir(parents=True)
                 entries[obj] = [(None, None)] * (stop-first)
                 done[obj] = set()
                 timings["stats"][obj] = dict(frames=0, corrections=0, correction_time=0.0, nonempty=0)
@@ -461,7 +493,16 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                         record(obj,f,empty,"no_seed" if f in boxes_by_id[obj] else "outside")
                 if not save_png:
                     storage_start = perf_counter()
-                    save_masks(dest / str(obj) / "housing.npz", (h,w), first, entries[obj])
+                    if "chunks" in indexed[obj]:
+                        for chunk_id, begin, end in indexed[obj]["chunks"]:
+                            start = max(first, begin + origins[obj])
+                            finish = min(stop, end + origins[obj])
+                            if start < finish:
+                                save_masks(dest / f"{chunk_id}.npz", (h,w), start,
+                                           entries[obj][start-first:finish-first])
+                    else:
+                        (dest / str(obj)).mkdir()
+                        save_masks(dest / str(obj) / "housing.npz", (h,w), first, entries[obj])
                     write_time = perf_counter() - storage_start
                     storage_seconds += write_time
                     record_seconds += write_time
@@ -726,7 +767,7 @@ def main():
     if not math.isfinite(limit) or limit < 0 or a.max_untrusted_frames < 1:
         p.error("Extrapolation seconds must be finite and nonnegative; untrusted frames must be positive")
     with a.index.open(encoding="utf-8-sig") as file:
-        samples = index_samples(json.load(file), a.sample_id)
+        samples = index_samples(json.load(file), a.sample_id, index_dir=a.index.parent)
     candidates = eligible_samples(a, samples, devices)
     selected = list(islice(candidates, a.count))
     if not selected:

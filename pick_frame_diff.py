@@ -38,7 +38,7 @@ def pick(args, index):
 
     chosen = {}
     paths = set()
-    samples = index_samples(index)
+    samples = index_samples(index, index_dir=args.index.parent)
     for name, cam, tracks, _, _ in eligible_samples(args, samples, args.gpus):
         path = (args.index.parent / cam["video_path"]).resolve()
         if path in paths:
@@ -59,11 +59,14 @@ def pick(args, index):
     return chosen
 
 
-def subset(index, chosen):
+def subset(index, chosen, index_dir):
     # Preserve original chunk provenance and resolve paths relative to the source index.
     if "chunks" in index:
         chunks = [dict(c, video_path=chosen[c["sample_id"]][-1]) for c in index["chunks"]
                   if c["sample_id"] in chosen and c["camera"] == "cam_1" and c["label"] == "traffic light"]
+        for chunk in chunks:
+            if "boxes_path" in chunk:
+                chunk["boxes_path"] = str((index_dir / chunk["boxes_path"]).resolve())
         return {"chunks": chunks}
     samples = []
     for sample in index["samples"]:
@@ -92,7 +95,7 @@ def main():
         raise SystemExit("未找到帧数相差 3 或 4 帧的可用视频")
     args.output.mkdir(parents=True)
     selected = args.output / "selected.json"
-    selected.write_text(json.dumps(subset(index, chosen), ensure_ascii=False), encoding="utf8")
+    selected.write_text(json.dumps(subset(index, chosen, args.index.parent), ensure_ascii=False), encoding="utf8")
     with (args.output / "videos.csv").open("w", encoding="utf-8-sig", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(["sample_id", "indexed_frames", "decoded_frames", "difference", "video_path"])
