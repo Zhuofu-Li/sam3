@@ -97,15 +97,22 @@ class JointTest(unittest.TestCase):
                     boxes[1] = np.nan
                     np.savez(root/path, boxes=boxes)
                 else:
-                    np.savez(root/path, boxes=boxes, scores=np.ones(n))
+                    np.savez(root/path, boxes=boxes, scores=np.ones(n, dtype=np.float32))
                 chunks.append(dict(sample_id="clip", camera="cam_1", label="traffic light",
                                    instance_id=2, video_path="clip.mp4", video_frames=300,
                                    width=64, height=24, fps=4, chunk_id=name, chunk_index=i,
                                    range=[begin,end], num_frames=n, boxes_path=path))
             index = {"chunks": chunks}
             sample = next(app.index_samples(index, index_dir=root))
-            moved = subset(index, {"clip": ("clip.mp4",)}, root)
-            self.assertEqual(sample, next(app.index_samples(moved, index_dir=dest)))
+            index["roots"] = {"frame_data": str(root), "video": "../videos"}
+            rooted = next(app.index_samples(index, index_dir=dest))
+            self.assertEqual(rooted["cameras"]["cam_1"]["annotations"], sample["cameras"]["cam_1"]["annotations"])
+            video = rooted["cameras"]["cam_1"]["video_path"]
+            self.assertEqual(Path(video), root/"videos"/"clip.mp4")
+            moved = subset(index, {"clip": (video,)}, dest)
+            self.assertEqual(rooted, next(app.index_samples(moved, index_dir=root/"elsewhere")))
+            index["roots"]["frame_data"] = ".."
+            self.assertEqual(rooted, next(app.index_samples(index, index_dir=dest)))
             cam = sample["cameras"]["cam_1"]
             tracks = cam["annotations"]["rfdetr"]
             self.assertIsNone(tracks[0]["boxes"][187])

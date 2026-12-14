@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from mask_archive import MaskArchive
-from propagate_cam_masks import mask_rect, render_preview
+from propagate_cam_masks import index_root, mask_rect, render_preview
 
 
 def read_mask_entry(folder, frame, archive):
@@ -95,7 +95,8 @@ def render_sample(video, sample, expected_window=None):
 def video_paths(index_path):
     index = json.loads(index_path.read_text(encoding="utf-8-sig"))
     if "chunks" in index:
-        return {chunk["sample_id"]: index_path.parent / chunk["video_path"]
+        video_root = index_root(index, index_path.parent, "video")
+        return {chunk["sample_id"]: video_root / chunk["video_path"]
                 for chunk in index["chunks"]
                 if chunk["camera"] == "cam_1" and chunk["label"] == "traffic light"}
     return {sample["sample_id"]: index_path.parent / sample["cameras"]["cam_1"]["video_path"]

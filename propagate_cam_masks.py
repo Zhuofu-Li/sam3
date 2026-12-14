@@ -27,10 +27,14 @@ DEFAULT_INDEX = (
 )
 
 
-def chunk_detections(chunk, index_dir):
+def index_root(index, index_dir, key):
+    return (index_dir / index.get("roots", {}).get(key, ".")).resolve()
+
+
+def chunk_detections(chunk, frame_root):
     if "boxes_path" not in chunk:
         return chunk["boxes"], chunk["scores"]
-    path = index_dir / chunk["boxes_path"]
+    path = frame_root / chunk["boxes_path"]
     with np.load(path, allow_pickle=False) as data:
         if "boxes" in data.files:
             boxes = data["boxes"]
@@ -59,6 +63,8 @@ def index_samples(index, sample_id=None, *, index_dir=Path(".")):
     if "chunks" not in index:
         yield from index["samples"]
         return
+    frame_root = index_root(index, index_dir, "frame_data")
+    video_root = index_root(index, index_dir, "video")
     grouped = {}
     for chunk in index["chunks"]:
         name = chunk["sample_id"]
@@ -78,7 +84,7 @@ def index_samples(index, sample_id=None, *, index_dir=Path(".")):
             if not chunk_id or Path(chunk_id).name != chunk_id or chunk_id in chunk_ids:
                 raise ValueError(f"Invalid or duplicate chunk ID: {chunk_id!r}")
             chunk_ids.add(chunk_id)
-            boxes, scores = chunk_detections(c, index_dir)
+            boxes, scores = chunk_detections(c, frame_root)
             if not (0 <= begin < end <= count and
                     end-begin == c["num_frames"] == len(boxes) == len(scores)):
                 raise ValueError(f"Invalid half-open range or array lengths: {c['chunk_id']}")
@@ -99,7 +105,8 @@ def index_samples(index, sample_id=None, *, index_dir=Path(".")):
                         continue
                 track["boxes"][f] = box
                 track["provenance"][f] = (c["chunk_id"], i, score)
-        cam = {k:head[k] for k in ("video_path","width","height","fps")}
+        cam = {k:head[k] for k in ("width","height","fps")}
+        cam["video_path"] = str(video_root / head["video_path"])
         cam.update(frames=count, annotations={"rfdetr":list(tracks.values())})
         yield {"sample_id":name,"cameras":{"cam_1":cam}}
 

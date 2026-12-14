@@ -119,7 +119,7 @@ done
 
 每条实例优先在输出窗口内按框面积与局部清晰度选择种子。窗口内缺少合格种子时，从窗口外按距离寻找。传播覆盖指定窗口，默认从第 0 帧到视频结束，可用 `--start` 和 `--frames` 缩短。首末有效框之外的非空结果标为 `extrapolated`，空预测标为 `not_visible`；这两类帧均缺少检测框核验。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.40）就尝试重新分割。初始种子和重分割结果的外接框 IoU 也需达到该阈值。CSV 中的 chunk_id、boxes_index 和 detector_score 可追溯提示来源。
 
-若 chunk 提供 `boxes_path`，相对路径从索引文件所在目录解析。NPZ 的 `boxes` 为原图像素 XYXY，形状为 `(num_frames, 4)`，可选的 `scores`、`valid` 为一维同长度数组。非有限坐标、空框和无效行按缺框处理。旧索引仍可内嵌 `boxes`、`scores`。
+相对路径 `boxes_path` 从 `roots.frame_data` 解析，`video_path` 从 `roots.video` 解析。绝对路径直接使用。根目录缺省或为相对路径时，以索引文件所在目录为基准。NPZ 的 `boxes` 为原图像素 XYXY，形状为 `(num_frames, 4)`，可选的 `scores`、`valid` 为一维同长度数组。非有限坐标、空框和无效行按缺框处理。旧索引仍可内嵌 `boxes`、`scores`。
 
 默认每个 chunk 保存为 `<样本ID>/<chunk_id>.npz`。同一实例连续跟踪后按半开区间切分，重叠帧写入各自的文件。例如 `[186, 279)` 覆盖原视频第 186 至 278 帧，共 93 帧。指定输出窗口或视频较短时只保存交集，跳过没有交集的片段。旧版 `samples` 索引仍输出 `<样本ID>/<ID>/housing.npz`。每个样本另存 `frames.csv` 和无声双栏 `preview.mp4`。可用 `--mask-format png` 保存逐帧 PNG，或用 `--no-preview` 跳过预览。
 

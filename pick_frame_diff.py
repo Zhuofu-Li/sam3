@@ -10,7 +10,7 @@ import sys
 
 from decord_input import open_cpu_reader
 from inspect_cam_masks import frame_origin
-from propagate_cam_masks import DEFAULT_INDEX, eligible_samples, index_samples
+from propagate_cam_masks import DEFAULT_INDEX, eligible_samples, index_root, index_samples
 
 
 def check_video(path, indexed):
@@ -62,11 +62,12 @@ def pick(args, index):
 def subset(index, chosen, index_dir):
     # Preserve original chunk provenance and resolve paths relative to the source index.
     if "chunks" in index:
+        frame_root = index_root(index, index_dir, "frame_data")
         chunks = [dict(c, video_path=chosen[c["sample_id"]][-1]) for c in index["chunks"]
                   if c["sample_id"] in chosen and c["camera"] == "cam_1" and c["label"] == "traffic light"]
         for chunk in chunks:
             if "boxes_path" in chunk:
-                chunk["boxes_path"] = str((index_dir / chunk["boxes_path"]).resolve())
+                chunk["boxes_path"] = str(frame_root / chunk["boxes_path"])
         return {"chunks": chunks}
     samples = []
     for sample in index["samples"]:
