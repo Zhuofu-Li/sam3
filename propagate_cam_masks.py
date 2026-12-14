@@ -121,20 +121,56 @@ def seed_candidates(frames, boxes_by_id, first, stop):
     return {obj: [f for _, f in sorted(values, reverse=True)] for obj, values in scores.items()}
 
 
-def propagate(tracker, new_track, obj, seed_frame, seed, end, step, frames, boxes, segment, threshold, stats):
-    """Restart from the corrected mask so subsequent predictions use that correction."""
+def run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
+                  args, stats, first, stop, max_extra, record, counters):
+    """Process a group in temporal order. Only change session state between streams."""
     import torch
 
-    cursor, anchor = seed_frame, seed
-    while cursor != end:
-        sid = new_track()
-        tracker.handle_request(dict(type="add_mask", session_id=sid, frame_index=cursor,
-                                    obj_id=obj, mask=torch.from_numpy(anchor)))
+    starts, edges, ends, history, failures = {}, {}, {}, {}, {}
+    for obj, (f, seed) in seeds.items():
+        boxes = boxes_by_id[obj]
+        edge = min(boxes) if step < 0 else max(boxes)
+        end = max(first, edge-max_extra) if step < 0 else min(stop-1, edge+max_extra)
+        if (end-f)*step <= 0:
+            continue
+        starts.setdefault(f, []).append(obj)
+        edges[obj], ends[obj] = edge, end
+        history[obj] = deque([(f, mask_rect(seed))], maxlen=2)
+        failures[obj] = 0
+    if not starts:
+        return
+
+    pending = sorted(starts, reverse=step > 0)
+    active = set()
+    updates = {}
+    sid = None
+    cursor = pending[-1]
+    while pending or active:
+        if not active:
+            cursor = pending[-1]
+            sid = new_track()
+        elif updates and not args.joint_propagation:
+            # Serial baseline: start from a clean state after each successful correction.
+            sid = new_track()
+        if pending and pending[-1] == cursor:
+            for obj in starts[pending.pop()]:
+                active.add(obj)
+                updates[obj] = seeds[obj][1]
+        for obj, mask in updates.items():
+            tracker.handle_request(dict(type="add_mask", session_id=sid, frame_index=cursor,
+                                        obj_id=obj, mask=torch.from_numpy(mask)))
+        updates.clear()
+
+        # Stop on the next scheduled join/exit, or earlier on correction or loss.
+        events = [ends[obj] for obj in active] + pending[-1:]
+        boundary = min(events) if step > 0 else max(events)
         stream = tracker.handle_stream_request(dict(type="propagate_in_video", session_id=sid,
-            start_frame_index=cursor, max_frame_num_to_track=abs(end-cursor)+1,
+            start_frame_index=cursor, max_frame_num_to_track=abs(boundary-cursor)+1,
             propagation_direction="forward" if step == 1 else "backward",
             force_tracker_propagation=True))
+        leaving = set()
         expected = cursor + step
+        counters["streams"] += 1
         with closing(stream):
             for result in stream:
                 f = int(result["frame_index"])
@@ -142,34 +178,69 @@ def propagate(tracker, new_track, obj, seed_frame, seed, end, step, frames, boxe
                     continue
                 if f != expected:
                     raise RuntimeError(f"Expected frame {expected}, got {f}")
-                stats["frames"] += 1
                 data = result["outputs"]
-                ids = list(data["out_obj_ids"])
-                mask = (np.asarray(data["out_binary_masks"][ids.index(obj)], dtype=bool)
-                        if obj in ids else np.zeros_like(anchor))
-                if mask.shape != anchor.shape:
-                    raise ValueError(f"Unexpected tracker mask shape {mask.shape}")
-                status, iou = "propagated", None
-                if f in boxes:
-                    iou = box_iou(mask_rect(mask), boxes[f])
-                    if iou < threshold:
-                        correction_start = perf_counter()
-                        corrected = fresh_mask(frames.read(f), boxes[f], segment)
-                        stats["corrections"] += 1
-                        stats["correction_time"] += perf_counter() - correction_start
-                        if box_iou(mask_rect(corrected), boxes[f]) >= threshold:
-                            mask, status = corrected, "reseed"
+                indices = {int(obj): i for i, obj in enumerate(data["out_obj_ids"])}
+                counters["stream_frames"] += 1
+                counters["max_active"] = max(counters["max_active"], len(active))
+                image = None
+                for obj in sorted(active):
+                    seed = seeds[obj][1]
+                    mask = (np.asarray(data["out_binary_masks"][indices[obj]], dtype=bool)
+                            if obj in indices else np.zeros_like(seed))
+                    if mask.shape != seed.shape:
+                        raise ValueError(f"Unexpected tracker mask shape {mask.shape}")
+                    info = stats[obj]
+                    info["frames"] += 1
+                    boxes = boxes_by_id[obj]
+                    status, iou = "propagated", None
+                    if f in boxes:
+                        iou = box_iou(mask_rect(mask), boxes[f])
+                        if iou < args.iou:
+                            started = perf_counter()
+                            if image is None:
+                                image = frames.read(f)
+                            corrected = fresh_mask(image, boxes[f], segment)
+                            info["corrections"] += 1
+                            info["correction_time"] += perf_counter() - started
+                            if box_iou(mask_rect(corrected), boxes[f]) >= args.iou:
+                                mask, status = corrected, "reseed"
+                                if f != ends[obj]:
+                                    updates[obj] = corrected
+                            else:
+                                mask, status = np.zeros_like(seed), "rejected"
+
+                    edge = edges[obj]
+                    if (f-edge)*step > 0:
+                        box = mask_rect(mask)
+                        if box[2] > box[0] and follows_recent_motion(f, box, history[obj]):
+                            history[obj].append((f, box))
+                            failures[obj] = 0
+                            status = "extrapolated"
                         else:
-                            mask, status = np.zeros_like(anchor), "rejected"
-                yield f, mask, status, iou
-                if f == end:
-                    return
-                if status == "reseed":
-                    cursor, anchor = f, mask
+                            failures[obj] += 1
+                            status = "not_visible" if box[2] == box[0] else "extrapolation_rejected"
+                            mask = np.zeros_like(seed)
+                    elif abs(f-edge) <= 1:
+                        box = mask_rect(mask)
+                        if box[2] > box[0]:
+                            history[obj].append((f, box))
+                        elif f == edge:
+                            history[obj].append((f, boxes[edge]))
+                    if first <= f < stop:
+                        record(obj, f, mask, status, iou)
+                    if f == ends[obj] or failures[obj] >= args.max_untrusted_frames:
+                        leaving.add(obj)
+                if f == boundary or updates or leaving:
+                    cursor = f
                     break
                 expected += step
             else:
-                raise RuntimeError(f"Tracker ended before frame {end}")
+                raise RuntimeError(f"Tracker ended before frame {boundary}")
+        active.difference_update(leaving)
+        if active:
+            for obj in sorted(leaving):
+                tracker.handle_request(dict(type="remove_object", session_id=sid,
+                                            frame_index=cursor, obj_id=obj))
 
 
 def follows_recent_motion(frame, box, history):
@@ -190,34 +261,6 @@ def follows_recent_motion(frame, box, history):
         center_y += (center_y - (earlier_box[1] + earlier_box[3]) / 2) * scale
     distance = math.hypot((box[0] + box[2]) / 2 - center_x, (box[1] + box[3]) / 2 - center_y)
     return distance <= max(4, 0.5 * math.hypot(width, height)) * math.sqrt(gap)
-
-
-def check_extrapolation(results, seed_frame, seed, edge, edge_box, step, max_untrusted):
-    history = deque([(seed_frame, mask_rect(seed))], maxlen=2)
-    empty = np.zeros_like(seed)
-    untrusted = 0
-    for f, mask, status, iou in results:
-        if (f - edge) * step <= 0:
-            if abs(f - edge) <= 1:
-                box = mask_rect(mask)
-                if box[0] < box[2] and box[1] < box[3]:
-                    history.append((f, box))
-                elif f == edge:
-                    history.append((f, edge_box))
-            yield f, mask, status, iou
-            continue
-
-        box = mask_rect(mask)
-        if box[0] < box[2] and box[1] < box[3] and follows_recent_motion(f, box, history):
-            untrusted = 0
-            history.append((f, box))
-            yield f, mask, "extrapolated", iou
-        else:
-            untrusted += 1
-            status = "not_visible" if box[0] == box[2] else "extrapolation_rejected"
-            yield f, empty, status, iou
-            if untrusted >= max_untrusted:
-                return
 
 
 def save_frame(dest, obj, f, mask):
@@ -308,32 +351,25 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
         started = perf_counter()
         ranked = seed_candidates(frames, boxes_by_id, first, stop)
         timings["seed"] = perf_counter() - started
-        for track in tracks:
+        timings.update(streams=0, stream_frames=0, max_active=0, joint=args.joint_propagation)
+        empty = np.zeros((h,w),bool)
+        origins = {t["id"]: frame_origin(t,cam["frames"],args.layout,args.frame_offset) for t in tracks}
+        indexed = {t["id"]: t for t in tracks}
+        groups = [list(indexed)] if args.joint_propagation else [[obj] for obj in indexed]
+        for group in groups:
             started = perf_counter()
-            obj = track["id"]
-            origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
-            seq = track["boxes"]
-            boxes = boxes_by_id[obj]
-            bounds = (min(boxes), max(boxes)) if boxes else None
-            folder = dest / str(obj)
-            folder.mkdir()
-            if save_png:
-                (folder / "housing").mkdir()
-            entries = [(None, None)] * (stop-first)
-            stats = {"frames": 0, "corrections": 0, "correction_time": 0.0}
-            timings["stats"][obj] = stats
-            done = set()
-            storage_seconds = 0.0
-            record_seconds = 0.0
-            def record(f, mask, status, iou=None):
+            seeds, entries, done = {}, {}, {}
+            storage_seconds = record_seconds = 0.0
+
+            def record(obj, f, mask, status, iou=None):
                 nonlocal storage_seconds, record_seconds
                 record_started = perf_counter()
-                i = f-origin
-                index = i if 0<=i<len(seq) else "-"
+                track, boxes = indexed[obj], boxes_by_id[obj]
+                i = f-origins[obj]
+                index = i if 0 <= i < len(track["boxes"]) else "-"
                 chunk_id, score = "", ""
                 if "provenance" in track:
-                    entry = track["provenance"].get(i)
-                    chunk_id,index,score = entry if entry else ("","-","")
+                    chunk_id,index,score = track["provenance"].get(i, ("","-",""))
                 storage_start = perf_counter()
                 if save_png:
                     save_frame(dest,obj,f,mask)
@@ -345,54 +381,56 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
                         rect = (x,y,r,b)
                         roi = mask[y:b,x:r]
                         pixels = np.count_nonzero(roi)
+                        timings["stats"][obj]["nonempty"] += 1
                         if not save_png or not args.no_preview:
                             packed = np.packbits(roi)
-                entries[f-first] = (rect, packed)
+                entries[obj][f-first] = (rect, packed)
                 storage_seconds += perf_counter() - storage_start
                 log.writerow([f,obj,index,status,boxes.get(f),iou,pixels,chunk_id,score])
                 if not args.no_preview:
                     records[f].append((obj,index,boxes.get(f),status,rect,packed))
-                done.add(f)
+                done[obj].add(f)
                 record_seconds += perf_counter() - record_started
 
-            candidates = ranked[obj]
-            outside = (f for f in boxes if not first <= f < stop)
-            candidates.extend(sorted(outside, key=lambda f: max(first-f, f-stop+1, 0)))
-            if bounds and (bounds[0] - max_extra >= stop or bounds[1] + max_extra < first):
-                candidates = []
-            for seed_frame in candidates:
-                mask = fresh_mask(frames.read(seed_frame),boxes[seed_frame],segment)
-                if box_iou(mask_rect(mask),boxes[seed_frame]) < args.iou:
+            for obj in group:
+                folder = dest / str(obj)
+                folder.mkdir()
+                if save_png:
+                    (folder / "housing").mkdir()
+                entries[obj] = [(None, None)] * (stop-first)
+                done[obj] = set()
+                timings["stats"][obj] = dict(frames=0, corrections=0, correction_time=0.0, nonempty=0)
+                boxes = boxes_by_id[obj]
+                if not boxes or min(boxes)-max_extra >= stop or max(boxes)+max_extra < first:
                     continue
-                if first <= seed_frame < stop:
-                    record(seed_frame,mask,"seed")
-                left = max(first, bounds[0] - max_extra)
-                right = min(stop - 1, bounds[1] + max_extra)
-                if left > right:
-                    break
-                for step,end,edge in ((-1,left,bounds[0]), (1,right,bounds[1])):
-                    if (end-seed_frame)*step <= 0:
-                        continue
-                    with closing(propagate(tracker,new_track,obj,seed_frame,mask,end,step,
-                                           frames,boxes,segment,args.iou,stats)) as results:
-                        for f,pred,status,iou in check_extrapolation(
-                                results, seed_frame, mask, edge, boxes[edge], step,
-                                args.max_untrusted_frames):
-                            if first <= f < stop:
-                                record(f,pred,status,iou)
-                break
-            empty = np.zeros((h,w),bool)
-            for f in range(first,stop):
-                if f not in done:
-                    record(f,empty,"no_seed" if f in boxes else "outside")
-            if not save_png:
-                storage_start = perf_counter()
-                save_masks(folder / "housing.npz", (h,w), first, entries)
-                write_time = perf_counter() - storage_start
-                storage_seconds += write_time
-                record_seconds += write_time
+                outside = (f for f in boxes if not first <= f < stop)
+                candidates = ranked[obj] + sorted(outside, key=lambda f: max(first-f, f-stop+1, 0))
+                for f in candidates:
+                    mask = fresh_mask(frames.read(f), boxes[f], segment)
+                    if box_iou(mask_rect(mask),boxes[f]) >= args.iou:
+                        seeds[obj] = (f, mask)
+                        if first <= f < stop:
+                            record(obj,f,mask,"seed")
+                        break
+
+            for step in (-1, 1):
+                run_direction(tracker, new_track, seeds, step, frames, boxes_by_id, segment,
+                              args, timings["stats"], first, stop, max_extra, record, timings)
+            for obj in group:
+                for f in range(first,stop):
+                    if f not in done[obj]:
+                        record(obj,f,empty,"no_seed" if f in boxes_by_id[obj] else "outside")
+                if not save_png:
+                    storage_start = perf_counter()
+                    save_masks(dest / str(obj) / "housing.npz", (h,w), first, entries[obj])
+                    write_time = perf_counter() - storage_start
+                    storage_seconds += write_time
+                    record_seconds += write_time
             total = perf_counter() - started
-            id_seconds[obj] = (total - record_seconds, storage_seconds, total)
+            if not args.joint_propagation:
+                id_seconds[group[0]] = (total - record_seconds, storage_seconds, total)
+            timings["storage"] = timings.get("storage", 0.0) + storage_seconds
+            timings["tracking"] = timings.get("tracking", 0.0) + total - record_seconds
     if args.no_preview:
         timings["preview"] = 0.0
         return None
@@ -403,30 +441,61 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
 
 
 def print_timing_summary(summaries, elapsed):
-    def percent(part, whole):
-        return 100 * part / whole if whole else 0.0
-
-    lines = ["", "========== 运行耗时汇总 =========="]
-    run_storage = 0.0
-    for target, timings in summaries:
-        lines.extend(["", f"样本 {target.name}", f"种子评分：{timings['seed']:.2f} 秒",
-                      f"ID   跟踪(s)   {timings['format']}处理(s)   ID总计(s)   保存占比   传播帧数   重分割次数   重分割(s)"])
-        sample_storage = 0.0
-        for obj, (tracking, storage, total) in timings["ids"].items():
-            stats = timings["stats"][obj]
-            lines.append(f"{obj:>3} {tracking:>9.2f} {storage:>10.2f} {total:>10.2f} "
-                         f"{percent(storage,total):>8.1f}% {stats['frames']:>8} "
-                         f"{stats['corrections']:>10} {stats['correction_time']:>10.2f}")
-            sample_storage += storage
-        run_storage += sample_storage
-        lines.extend([f"所有 ID 合计：{sum(t[2] for t in timings['ids'].values()):.2f} 秒",
-                      f"掩码处理与写入：{sample_storage:.2f} 秒，占样本总耗时 {percent(sample_storage,timings['total']):.1f}%",
-                      f"预览生成：{timings['preview']:.2f} 秒",
-                      f"样本总耗时：{timings['total']:.2f} 秒",
-                      f"输出目录：{target}"])
-    lines.append(f"\n整次运行（含索引读取和模型加载）：{elapsed:.2f} 秒")
-    lines.append(f"整次掩码处理与写入：{run_storage:.2f} 秒，占整次运行 {percent(run_storage,elapsed):.1f}%")
+    lines = ["", "========== 工作进程耗时汇总 =========="]
+    for target, t in summaries:
+        lines.append(f"样本 {target.name}  种子评分 {t['seed']:.2f}s  跟踪 {t['tracking']:.2f}s  "
+                     f"{t['format']}处理 {t['storage']:.2f}s  预览 {t['preview']:.2f}s  总计 {t['total']:.2f}s")
+        lines.append("ID   传播帧数  非空帧数  重分割次数  重分割(s)" +
+                     ("" if t["joint"] else "   跟踪(s)  保存(s)  ID总计(s)  保存占比"))
+        for obj, info in t["stats"].items():
+            row = (f"{obj:>3} {info['frames']:>8} {info['nonempty']:>9} "
+                   f"{info['corrections']:>9} {info['correction_time']:>10.2f}")
+            if not t["joint"]:
+                tr, save, total = t["ids"][obj]
+                row += f" {tr:>9.2f} {save:>8.2f} {total:>9.2f} {100*save/max(total,1e-9):>7.1f}%"
+            lines.append(row)
+        lines.append(f"输出目录 {target}")
+    lines.append(f"本进程耗时（含模型加载）{elapsed:.2f}s")
     print("\n".join(lines), flush=True)
+
+
+def finish_run(a, selected, started, config, baseline):
+    elapsed = perf_counter()-started
+    rows = {name: json.loads((a.output/name/"timing.json").read_text(encoding="utf8"))
+            for name, *_ in selected}
+    tracking = sum(t["tracking"] for t in rows.values())
+    frames = sum(stop-first for _, _, _, first, stop in selected)
+    mode = "joint" if a.joint_propagation else "serial"
+    stats = [info for t in rows.values() for info in t["stats"].values()]
+    report = dict(mode=mode, config=config, elapsed=elapsed, tracking=tracking,
+                  samples_per_hour=len(rows)*3600/elapsed, video_fps=frames/elapsed,
+                  object_frames=sum(s["frames"] for s in stats),
+                  nonempty=sum(s["nonempty"] for s in stats),
+                  corrections=sum(s["corrections"] for s in stats),
+                  stream_frames=sum(t["stream_frames"] for t in rows.values()),
+                  max_active=max(t["max_active"] for t in rows.values()), samples=rows)
+    lines = [f"\n========== 全部 {len(rows)} 个样本 / {mode} ==========",
+             f"整批实际耗时（含索引和模型加载）{elapsed:.2f}s  "
+             f"吞吐 {report['samples_per_hour']:.2f} 视频/小时  {frames/elapsed:.2f} 原视频帧/秒",
+             f"各样本累计跟踪 {tracking:.2f}s  保存 {sum(t['storage'] for t in rows.values()):.2f}s  "
+             f"预览 {sum(t['preview'] for t in rows.values()):.2f}s",
+             f"传播目标帧 {report['object_frames']}  非空目标帧 {report['nonempty']}  "
+             f"重分割 {report['corrections']} 次  传播输出帧（不含起点）{report['stream_frames']}  "
+             f"最大同时跟踪 {report['max_active']} 个 ID"]
+    for gpu in sorted({t["gpu"] for t in rows.values()}):
+        batch = [t for t in rows.values() if t["gpu"] == gpu]
+        lines.append(f"GPU {gpu}  {len(batch)} 个样本  样本处理合计 {sum(t['total'] for t in batch):.2f}s")
+    if baseline:
+        ratio = baseline["elapsed"]/elapsed
+        report["speedup"] = ratio
+        lines.append(f"串行 {baseline['elapsed']:.2f}s / 联合 {elapsed:.2f}s = {ratio:.3f}x，"
+                     f"实际耗时变化 {(elapsed/baseline['elapsed']-1)*100:+.1f}%")
+        lines.append(f"累计跟踪 {baseline['tracking']:.2f}s → {tracking:.2f}s  "
+                     f"非空目标帧 {baseline['nonempty']} → {report['nonempty']}  "
+                     f"重分割 {baseline['corrections']} → {report['corrections']}")
+    path = a.output/"benchmark.json"
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
+    print("\n".join(lines + [f"计时报告 {path}"]), flush=True)
 
 
 def main():
@@ -438,6 +507,8 @@ def main():
     p.add_argument("output",type=Path,help="Parent of new per-sample output directories")
     p.add_argument("--mask-format", choices=("npz", "png"), default="npz")
     p.add_argument("--no-preview", action="store_true", help="Skip preview video encoding")
+    p.add_argument("--joint-propagation", action="store_true", help="Track overlapping IDs in one propagation stream")
+    p.add_argument("--compare-with", type=Path, help="Serial benchmark.json for the same videos and settings")
     p.add_argument("--sample-id")
     p.add_argument("--count",type=int,help="Number of eligible cam_1 samples (default: one per GPU)")
     p.add_argument("--gpus",type=int,nargs="+",help="GPU indices within the visible devices, e.g. --gpus 0 1 2")
@@ -506,11 +577,27 @@ def main():
             break
     if not selected:
         p.error("No matching sample with usable boxes and a nonempty output window")
+    if len(selected) < a.count:
+        print(f"仅找到 {len(selected)} 个有效样本，少于请求的 {a.count} 个", flush=True)
     if not a.checkpoint.is_file():
         p.error("Checkpoint file missing")
     del samples
+    config = dict(index=str(a.index.resolve()), checkpoint=str(a.checkpoint.resolve()),
+                  devices=devices, iou=a.iou, layout=a.layout, offset=a.frame_offset,
+                  extra=limit, untrusted=a.max_untrusted_frames, preview=not a.no_preview,
+                  mask_format=a.mask_format,
+                  videos=[[name,first,stop,[t["id"] for t in tracks]]
+                          for name,cam,tracks,first,stop in selected])
+    baseline = None
+    if a.compare_with:
+        baseline = json.loads(a.compare_with.read_text(encoding="utf8"))
+        if not a.joint_propagation or baseline.get("mode") != "serial" or baseline.get("config") != config:
+            p.error("Comparison requires joint mode and a serial report with matching samples, devices and settings")
+    if (a.output/"benchmark.json").exists() or any((a.output/name).exists() for name, *_ in selected):
+        p.error("Results already exist. Choose a new output directory")
     if not devices:
-        return run_batch(a, selected, run_started)
+        run_batch(a, selected)
+        return finish_run(a, selected, run_started, config, baseline)
     if len({s[0] for s in selected}) != len(selected):
         p.error("Duplicate sample IDs in GPU batch")
     if len(selected) < min(len(devices), a.count):
@@ -521,7 +608,7 @@ def main():
         for i, device in enumerate(devices[:len(selected)]):
             batch = selected[i::len(devices)]
             print(f"GPU {device} -> {', '.join(s[0] for s in batch)}", flush=True)
-            proc = ctx.Process(target=run_batch, args=(a, batch, run_started, device))
+            proc = ctx.Process(target=run_batch, args=(a, batch, device))
             proc.start()
             workers.append(proc)
         for proc in workers:
@@ -534,10 +621,11 @@ def main():
     failed = [gpu for gpu, proc in zip(devices, workers) if proc.exitcode]
     if failed:
         raise SystemExit(f"Failed GPU workers: {failed}")
-    print(f"全部 {len(selected)} 个样本并行总耗时 {perf_counter()-run_started:.2f} 秒")
+    finish_run(a, selected, run_started, config, baseline)
 
 
-def run_batch(a, selected, run_started, device=None):
+def run_batch(a, selected, device=None):
+    run_started = perf_counter()
     if device is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = device
     from sam3.model_builder import build_sam3_video_predictor
@@ -560,8 +648,11 @@ def run_batch(a, selected, run_started, device=None):
             dest.mkdir()
             print(f"{name}: frames [{first}, {stop})",flush=True)
             run_sample(video,dest,cam,tracks,first,stop,a,segment,tracker,timings=timings)
+            timings["total"] = perf_counter() - sample_started
+            timings["gpu"] = device or "default"
+            (dest/"timing.json").write_text(json.dumps(timings), encoding="utf8")
             dest.rename(target)
-        timings["total"] = perf_counter() - sample_started
+        print(f"GPU {timings['gpu']} {name} 跟踪 {timings['tracking']:.2f}s  样本总计 {timings['total']:.2f}s", flush=True)
         summaries.append((target, timings))
     print_timing_summary(summaries, perf_counter() - run_started)
 
