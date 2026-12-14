@@ -78,7 +78,7 @@ ls -lh ./weights/sam3.pt
   --checkpoint "$CKPT" --count 3 --frames 250
 ```
 
-每条实例优先在输出窗口内按框面积与局部清晰度选择种子。窗口内缺少合格种子时，从窗口外按距离寻找。传播覆盖指定窗口，默认从第 0 帧到视频结束，可用 `--start` 和 `--frames` 缩短。首末有效框之外的非空结果标为 `extrapolated`，空预测标为 `not_visible`；这两类帧均缺少检测框核验。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.35）就尝试重新分割。CSV 中的 chunk_id、boxes_index 和 detector_score 可追溯提示来源。
+每条实例优先在输出窗口内按框面积与局部清晰度选择种子。窗口内缺少合格种子时，从窗口外按距离寻找。传播覆盖指定窗口，默认从第 0 帧到视频结束，可用 `--start` 和 `--frames` 缩短。首末有效框之外的非空结果标为 `extrapolated`，空预测标为 `not_visible`；这两类帧均缺少检测框核验。有框帧上，预测 mask 外接框与检测框的 IoU 低于 `--iou`（默认 0.40）就尝试重新分割。初始种子和重分割结果的外接框 IoU 也需达到该阈值。CSV 中的 chunk_id、boxes_index 和 detector_score 可追溯提示来源。
 
 每个样本默认生成每个 ID 的整灯二值掩码 `<ID>/housing.npz`、`frames.csv` 和无声双栏 `preview.mp4`。设置 `SAM3_INDEX` 后可省略索引位置参数。使用 `--mask-format png` 可恢复逐帧 PNG；批处理时加 `--no-preview` 跳过预览。
 
