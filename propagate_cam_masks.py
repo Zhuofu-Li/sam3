@@ -269,7 +269,7 @@ def save_frame(dest, obj, f, mask):
         raise OSError(f"Cannot write {path}")
 
 
-def render_preview(video, dest, records, first, stop):
+def render_preview(video, dest, records, first, stop, frame_source=None):
     def fit(image, w, h):
         ratio = min(w/image.shape[1], h/image.shape[0])
         scaled = cv2.resize(image, (max(1,round(image.shape[1]*ratio)), max(1,round(image.shape[0]*ratio))))
@@ -310,7 +310,8 @@ def render_preview(video, dest, records, first, stop):
             cv2.putText(image,f"{title}  f={f}",(left+3,18),0,.49,(255,255,255),1,cv2.LINE_AA)
         for j,label in enumerate(labels):
             cv2.putText(image,label,(3,h-6-16*j),0,.43,(255,255,255),1,cv2.LINE_AA)
-    return write_video(video,dest/"preview.mp4",{},overlay=overlay,frame_range=(first,stop))
+    return write_video(video,dest/"preview.mp4",{},overlay=overlay,frame_range=(first,stop),
+                       frame_source=frame_source)
 
 
 def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *, timings=None):
@@ -327,17 +328,26 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
     save_png = args.mask_format == "png"
     timings["format"] = args.mask_format.upper()
     timings["stats"] = {}
-    with ExitStack() as resources, closing(Frames(video,(w,h))) as frames, (dest/"frames.csv").open("w",newline="") as file:
+    preview_source = None
+    timings["decoder"] = args.decoder
+    timings["session_load"] = 0.0
+    with ExitStack() as resources, (dest/"frames.csv").open("w",newline="") as file:
         session_id = None
+        session_used = False
+
+        def start_session():
+            nonlocal session_id
+            started = perf_counter()
+            session_id = tracker.handle_request(dict(type="start_session", resource_path=str(video),
+                                                     offload_video_to_cpu=True))["session_id"]
+            resources.callback(tracker.handle_request, dict(type="close_session", session_id=session_id))
+            timings["session_load"] = perf_counter() - started
 
         def new_track():
-            nonlocal session_id
-            if session_id is None:
-                session_id = tracker.handle_request(dict(type="start_session", resource_path=str(video),
-                                                         offload_video_to_cpu=True))["session_id"]
-                resources.callback(tracker.handle_request, dict(type="close_session", session_id=session_id))
-            else:
+            nonlocal session_used
+            if session_used:
                 tracker.handle_request(dict(type="reset_session", session_id=session_id))
+            session_used = True
             return session_id
 
         log = csv.writer(file)
@@ -348,6 +358,17 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
             origin = frame_origin(track,cam["frames"],args.layout,args.frame_offset)
             boxes_by_id[track["id"]] = {origin+i:pixel_box(raw,w,h) for i,raw in enumerate(track["boxes"])
                                        if raw is not None and 0 <= origin+i < cam["frames"]}
+        if args.decoder == "decord-gpu":
+            from decord_input import DecordInput
+            frames = DecordInput(video, cam, boxes_by_id, range(0) if args.no_preview else range(first, stop))
+            with frames.during_session_start():
+                start_session()
+            timings.update(decode_cache=frames.seconds, cache_bytes=frames.cache_bytes)
+            if not args.no_preview:
+                preview_source = (frames.preview_frame, fps)
+        else:
+            frames = resources.enter_context(closing(Frames(video,(w,h))))
+            start_session()
         started = perf_counter()
         ranked = seed_candidates(frames, boxes_by_id, first, stop)
         timings["seed"] = perf_counter() - started
@@ -435,7 +456,7 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
         timings["preview"] = 0.0
         return None
     started = perf_counter()
-    codec = render_preview(video,dest,records,first,stop)
+    codec = render_preview(video,dest,records,first,stop,preview_source)
     timings["preview"] = perf_counter() - started
     return codec
 
@@ -443,6 +464,9 @@ def run_sample(video, dest, cam, tracks, first, stop, args, segment, tracker, *,
 def print_timing_summary(summaries, elapsed):
     lines = ["", "========== 工作进程耗时汇总 =========="]
     for target, t in summaries:
+        lines.append(f"{target.name}  {t['decoder']}  SAM3 会话加载 {t['session_load']:.2f}s")
+        if "decode_cache" in t:
+            lines.append(f"  其中解码、回传和缓存 {t['decode_cache']:.2f}s  原图缓存 {t['cache_bytes']/2**20:.1f} MiB")
         lines.append(f"样本 {target.name}  种子评分 {t['seed']:.2f}s  跟踪 {t['tracking']:.2f}s  "
                      f"{t['format']}处理 {t['storage']:.2f}s  预览 {t['preview']:.2f}s  总计 {t['total']:.2f}s")
         lines.append("ID   传播帧数  非空帧数  重分割次数  重分割(s)" +
@@ -474,7 +498,7 @@ def finish_run(a, selected, started, config, baseline):
                   corrections=sum(s["corrections"] for s in stats),
                   stream_frames=sum(t["stream_frames"] for t in rows.values()),
                   max_active=max(t["max_active"] for t in rows.values()), samples=rows)
-    lines = [f"\n========== 全部 {len(rows)} 个样本 / {mode} ==========",
+    lines = [f"\n========== 全部 {len(rows)} 个样本 / {mode} / {a.decoder} ==========",
              f"整批实际耗时（含索引和模型加载）{elapsed:.2f}s  "
              f"吞吐 {report['samples_per_hour']:.2f} 视频/小时  {frames/elapsed:.2f} 原视频帧/秒",
              f"各样本累计跟踪 {tracking:.2f}s  保存 {sum(t['storage'] for t in rows.values()):.2f}s  "
@@ -507,6 +531,8 @@ def main():
     p.add_argument("output",type=Path,help="Parent of new per-sample output directories")
     p.add_argument("--mask-format", choices=("npz", "png"), default="npz")
     p.add_argument("--no-preview", action="store_true", help="Skip preview video encoding")
+    p.add_argument("--decoder", choices=("decord-gpu", "opencv"), default="decord-gpu",
+                   help="Input decoder (default decord-gpu requires a CUDA build of Decord)")
     p.add_argument("--joint-propagation", action="store_true", help="Track overlapping IDs in one propagation stream")
     p.add_argument("--compare-with", type=Path, help="Serial benchmark.json for the same videos and settings")
     p.add_argument("--sample-id")
@@ -585,7 +611,7 @@ def main():
     config = dict(index=str(a.index.resolve()), checkpoint=str(a.checkpoint.resolve()),
                   devices=devices, iou=a.iou, layout=a.layout, offset=a.frame_offset,
                   extra=limit, untrusted=a.max_untrusted_frames, preview=not a.no_preview,
-                  mask_format=a.mask_format,
+                  mask_format=a.mask_format, decoder=a.decoder,
                   videos=[[name,first,stop,[t["id"] for t in tracks]]
                           for name,cam,tracks,first,stop in selected])
     baseline = None
@@ -628,6 +654,12 @@ def run_batch(a, selected, device=None):
     run_started = perf_counter()
     if device is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = device
+    if a.decoder == "decord-gpu":
+        try:
+            import decord
+        except (ImportError, OSError) as exc:
+            raise RuntimeError("Run bash setup_decord_gpu.sh or select --decoder opencv") from exc
+        print(f"Decord {decord.__version__} GPU 0 (worker {device})", flush=True)
     from sam3.model_builder import build_sam3_video_predictor
     segment = make_segmenter(a.checkpoint)
     tracker = build_sam3_video_predictor(checkpoint_path=str(a.checkpoint),gpus_to_use=[0],
