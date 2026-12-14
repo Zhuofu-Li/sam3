@@ -47,6 +47,12 @@ def pixel_box(raw, w, h):
     return box
 
 
+def crop_bounds(box, w, h):
+    x, y, r, b = box
+    pad = max(12, (max(r-x, b-y)+1)//2)
+    return max(0, x-pad), max(0, y-pad), min(w, r+pad), min(h, b+pad)
+
+
 def make_segmenter(checkpoint):
     import torch
     from PIL import Image
@@ -61,9 +67,8 @@ def make_segmenter(checkpoint):
     @torch.inference_mode()
     def segment(frame, box):
         x1, y1, x2, y2 = box
-        pad = max(12, (max(x2 - x1, y2 - y1) + 1) // 2)
-        left, top = max(0, x1 - pad), max(0, y1 - pad)
-        crop = frame[top:y2 + pad, left:x2 + pad]
+        left, top, right, bottom = crop_bounds(box, frame.shape[1], frame.shape[0])
+        crop = frame[top:bottom, left:right]
         prompt = np.array([x1-left, y1-top, x2-left, y2-top], dtype=np.float32)
         image = Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()):
